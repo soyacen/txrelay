@@ -1,171 +1,170 @@
 # txrelay
 
-Transactional Outbox and durable Inbox for MySQL 8 and PostgreSQL 16 or later.
-Each broker adapter is a separate Go module.
+Transactional outbox and durable inbox for Go, with MySQL and PostgreSQL storage and support for Kafka, AMQP 1.0, and NATS JetStream.
 
-| Broker | Go module | Outbox binding |
-| --- | --- | --- |
-| Kafka | `github.com/soyacen/txrelay/protocol/kafka_sarama` | `producer.Topic(topic)` |
-| AMQP 1.0 | `github.com/soyacen/txrelay/protocol/amqp` | `producer.Outbox()` |
-| NATS JetStream | `github.com/soyacen/txrelay/protocol/nats_jetstream` | `producer.Outbox()` |
+Use txrelay to publish CloudEvents from a database transaction and process incoming events from a durable local queue.
 
-## Set up a pipeline
+1. Your application updates its business tables and enqueues an event in the same transaction.
+2. An Outbox worker publishes the committed event to the broker.
+3. The broker consumer commits a receipt to the Inbox before acknowledging delivery or marking the offset.
+4. An Inbox worker invokes the registered handler. The handler can update local tables and enqueue follow-up events in the same transaction.
 
-1. Require the adapter module for your database and apply its schema alongside your business tables.
+## Requirements
 
-   | Database | Go module | Schema | `sqlx` driver |
-   | --- | --- | --- | --- |
-   | MySQL 8 InnoDB | `github.com/soyacen/txrelay/persistence/mysql` | [MySQL DDL](persistence/mysql/schema.sql) | `mysql` from `github.com/go-sql-driver/mysql`, with `parseTime=true&loc=UTC` |
-   | PostgreSQL 16+ | `github.com/soyacen/txrelay/persistence/postgressql` | [PostgreSQL DDL](persistence/postgressql/schema.sql) | `pgx` from `github.com/jackc/pgx/v5/stdlib`, with the application schema on `search_path` |
+This checkout requires Go 1.27. The core, database adapters, and broker adapters are separate Go modules.
 
-2. Pass the same `*sqlx.DB` to your business repositories and the adapter's
-   `NewStore`. Append each event inside the transaction that commits the business change.
-3. Create an Outbox worker with `txrelay.NewWorker(store.Outbox(), publish, options)`,
-   where `publish` is the broker binding from the table.
-4. Create an Inbox with `store.Inbox(consumerName)`. Use the same name on replicas
-   that share a logical consumer. Register handlers with `txrelay.NewRegistry`
-   and pass `txrelay.Receiver{Store: inbox, Handlers: registry}` to the adapter.
-   Run a worker with `txrelay.NewWorker(inbox, registry.Handle, options)`. The
-   Inbox worker and handlers use the receiver service's database pool.
-5. Run the workers and consumer using `Run(ctx)`. Cancel their contexts and wait
-   for them to exit before closing the producer and database. Frameworks with
-   their own scheduler can call `Drain` and `Reconcile` directly.
+| Database | Adapter import suffix | Schema | Driver setup |
+| --- | --- | --- | --- |
+| MySQL 8 with InnoDB | `persistence/mysql` | [MySQL DDL](persistence/mysql/schema.sql) | Register `github.com/go-sql-driver/mysql` and use `parseTime=true&loc=UTC` in the DSN. |
+| PostgreSQL 16+ | `persistence/postgressql` | [PostgreSQL DDL](persistence/postgressql/schema.sql) | Register `github.com/jackc/pgx/v5/stdlib` and include the application schema in `search_path`. |
 
-When developing from this checkout, configure the main module with Go replacements
-for the root txrelay module and each selected adapter. See [MuonFlow's Go module](../go/go.mod)
-for an example. AMQP uses an additional replacement for the CloudEvents binding.
-Add it to the main module, adjusting the local path to the checkout.
+| Broker | Adapter import suffix | Outbox handler | Consumer constructor |
+| --- | --- | --- | --- |
+| Kafka | `protocol/kafka_sarama` | `producer.Topic(topic)` | `kafka_sarama.NewGroup` |
+| AMQP 1.0 | `protocol/amqp` | `producer.Outbox()` | `amqp.NewConsumer` |
+| NATS JetStream | `protocol/nats_jetstream` | `producer.Outbox()` | `nats_jetstream.NewConsumer` |
+
+Prefix each import suffix with `github.com/soyacen/txrelay/`.
+
+## Quick start
+
+### 1. Add the modules and apply the schema
+
+For a local checkout at `../txrelay` relative to your application's `go.mod`, add the core and the adapters you use. The following example selects PostgreSQL and Kafka.
 
 ```go
-replace github.com/cloudevents/sdk-go/protocol/amqp/v2 => ../muonflow/txrelay/protocol/amqp/third_party/cloudevents-amqp
+require (
+    github.com/soyacen/txrelay v0.0.0
+    github.com/soyacen/txrelay/persistence/postgressql v0.0.0
+    github.com/soyacen/txrelay/protocol/kafka_sarama v0.0.0
+)
+
+replace github.com/soyacen/txrelay => ../txrelay
+replace github.com/soyacen/txrelay/persistence/postgressql => ../txrelay/persistence/postgressql
+replace github.com/soyacen/txrelay/protocol/kafka_sarama => ../txrelay/protocol/kafka_sarama
 ```
 
-### Broker configuration
+Apply the selected adapter's schema alongside your business tables. In each service, give the adapter and your repositories the same `*sqlx.DB` so they can share the transaction carried in the context.
 
-- Kafka uses `kafka_sarama.NewProducer` and `kafka_sarama.NewGroup`. Keep
-  consumer-group IDs stable and route each key to a stable topic partition.
-- AMQP uses `amqp.NewProducer` and `amqp.NewConsumer`, each with an `amqp.Config`
-  containing the broker URL and link address. Create durable RabbitMQ 4.x queues,
-  exchanges and bindings in advance. Use an address like `/queues/orders` for
-  a consumer and `/exchanges/domain-events/orders` or `/queues/orders` for a
-  producer. Use `amqps://` for production credentials and set `TLSConfig` for
-  private certificate authorities. The consumer account needs access to the
-  SQL `inbox_streams` table for keyed receipts.
-- JetStream uses `nats_jetstream.NewProducer` with a stream and publish subject,
-  and `nats_jetstream.NewConsumer` with a stream and durable consumer name.
-  Precreate the stream and a pull consumer with explicit ack, `MaxAckPending=1`
-  and unlimited delivery attempts (`MaxDeliver=-1`). Set `AckWait` above the
-  time needed to persist a receipt and confirm it. Stream and consumer names
-  should remain stable for the lifetime of the Inbox. Use connection options
-  for TLS and authentication.
+### 2. Enqueue an event in the business transaction
 
-### Transactional producer
-
-This PostgreSQL example uses `github.com/soyacen/txrelay/persistence/postgressql`
-and `github.com/soyacen/txrelay/sqltx`. Register the driver with
-`import _ "github.com/jackc/pgx/v5/stdlib"` and open the pool with
-`sqlx.ConnectContext(ctx, "pgx", dsn)`. For MySQL, use `mysql.NewStore` and
-replace the PostgreSQL placeholders with `?`. The same transaction functions
-apply to both adapters.
+This example uses PostgreSQL and imports `github.com/cloudevents/sdk-go/v2`, `github.com/soyacen/txrelay/persistence/postgressql`, and `github.com/soyacen/txrelay/sqltx`. Open `db` with `sqlx.ConnectContext(ctx, "pgx", dsn)` after registering the driver.
 
 ```go
 store := postgressql.NewStore(db)
 err := sqltx.WithTx(ctx, db, func(ctx context.Context) error {
     tx, _ := sqltx.TxFromContext(ctx, db)
-    if _, err := tx.ExecContext(ctx, "UPDATE orders SET status = $1 WHERE id = $2", "paid", orderID); err != nil {
+    if _, err := tx.ExecContext(ctx,
+        "UPDATE orders SET status = $1 WHERE id = $2", "paid", orderID,
+    ); err != nil {
         return err
     }
+
     event := cloudevents.NewEvent()
     event.SetSource("/orders")
     event.SetID(eventID)
     event.SetType("orders.paid.v1")
-    if err := event.SetData(cloudevents.ApplicationJSON, map[string]string{"orderId": orderID}); err != nil {
+    if err := event.SetData(cloudevents.ApplicationJSON, map[string]string{
+        "orderId": orderID,
+    }); err != nil {
         return err
     }
+
     return store.Enqueue(ctx, &event, []byte(orderID))
 })
 ```
 
-Wrap handler business writes in the Inbox transaction by looking up its transaction with `sqltx.TxFromContext(ctx, db)`. A handler can also enqueue downstream events using the same context. Handler errors roll back its local effects and schedule a retry. External calls need their own idempotency key or a durable local task. `sqltx.AfterCommit` is suitable for best-effort notifications such as waking an independently recoverable worker.
+Use a stable ordering key such as the order ID for related events. For MySQL, use `mysql.NewStore(db)`, open the connection with the `mysql` driver, and use `?` placeholders in the update.
 
-## Ordering and recovery
+### 3. Wire the workers and consumer
 
-Outbox writes serialize per key. Inbox workers process one outstanding
-receipt for each consumer, broker destination, partition and key. Kafka uses
-the partition offset. JetStream uses the stream sequence across all subjects
-of the stream. JetStream limits each durable pull consumer to one unconfirmed
-message, including when multiple replicas share the consumer. Different keys
-can run concurrently after receipt commit.
+- **Publisher.** Construct the broker producer and pass its Outbox handler from the table to `txrelay.NewWorker(store.Outbox(), publish, options)`.
+- **Receiver.** Create `inbox := store.Inbox(consumerName)` using the receiving service's database pool. Use the same consumer name across replicas of the same logical consumer. Register handlers with `txrelay.NewRegistry(handlers...)` and pass `txrelay.Receiver{Store: inbox, Handlers: registry}` to the broker consumer constructor.
+- **Handler worker.** Create it with `txrelay.NewWorker(inbox, registry.Handle, options)`. Each handler implements `EventTypes() []string` and `Handle(context.Context, *cloudevents.Event) error`.
 
-AMQP uses the database's commit order for each queue and key, so concurrent
-deliveries and broker redelivery can change the order relative to publication.
-Unkeyed receipts run independently. A dead event blocks its key. A replay
-retains identity and order, and a skip releases the key.
+Run each worker and the broker consumer with `Run(ctx)`. On shutdown, cancel their contexts and wait for the loops to exit, then close the broker clients and database pools. If your application owns the worker schedule, call `Drain` and `Reconcile` directly.
 
-All three brokers deliver at least once. A producer can repeat a confirmed
-send if it fails to record its Outbox completion. A consumer can receive
-another delivery after the Inbox commit. Keep receipts for the entire replay
-horizon so the same consumer, CloudEvents source and event ID reuse the
-original receipt. Kafka and JetStream also deduplicate by broker position.
+Inside a handler, retrieve its Inbox transaction with `sqltx.TxFromContext(ctx, db)` for business writes. Pass the same context to `store.Enqueue` to save follow-up events. A handler error rolls back local effects and schedules a retry according to the worker's retry policy. External calls need their own idempotency key or a durable local task. Use `sqltx.AfterCommit` for best-effort notifications such as waking a worker that can recover independently.
 
-`Worker.Reconcile` recovers expired claims, reports pending, leased and dead
-counts and their oldest enqueue time, and calls the optional
-`Options.ReconcileBusiness` callback. Use an idempotent callback that can run
-on different replicas. A confirmed send can finalize after the worker
-deadline while the original Outbox lease remains valid.
+## Broker configuration
 
-### Replay a dead letter
+- **Kafka.** Build the publisher with `kafka_sarama.NewProducer`. Keep consumer group IDs stable and route each ordering key to a stable topic partition.
+- **AMQP 1.0.** Build the publisher with `amqp.NewProducer`. Set the broker URL and link address in `amqp.Config`. For RabbitMQ 4.x, create durable queues, exchanges, and bindings ahead of time. A consumer can use `/queues/orders` and a producer can use `/exchanges/domain-events/orders` or `/queues/orders`. Use `amqps://` and configure `TLSConfig` when using a private CA. The receiver's database account needs access to `inbox_streams` for keyed receipts.
+- **NATS JetStream.** Build the publisher with `nats_jetstream.NewProducer` using the stream and publish subject. Precreate the stream and a durable pull consumer with explicit acknowledgments, `MaxAckPending=1`, and `MaxDeliver=-1`. Set `AckWait` above the time needed to commit and acknowledge an Inbox receipt. Keep stream and durable consumer names stable across restarts and replicas. Configure TLS and authentication through the connection options.
 
-Inspect the event identity, failure reason and broker position from `Queue.Dead`. Once the cause is resolved, replay the selected row by its local ID. For example, a repair command for one failed Outbox event can use this flow.
+## Delivery and ordering
 
-```go
-func replay(ctx context.Context, queue *postgressql.Queue, source, eventID string) error {
-    var after uint64
-    for {
-        letters, err := queue.Dead(ctx, after, 100)
-        if err != nil {
-            return err
-        }
-        if len(letters) == 0 {
-            return fmt.Errorf("dead letter %s/%s not found", source, eventID)
-        }
-        for _, letter := range letters {
-            if letter.Replayable && letter.EventSource == source && letter.EventID == eventID {
-                return queue.RetryDead(ctx, letter.ID)
-            }
-            after = letter.ID
-        }
-    }
-}
-```
+All three broker adapters use at-least-once delivery. A publish can repeat if the broker confirms the send and the Outbox worker fails to record completion. A delivery can also repeat after the receiver commits its Inbox receipt. Retain receipts for the full replay horizon so deliveries with the same consumer name, CloudEvents source, and event ID reuse their original receipt. Kafka and JetStream also deduplicate by broker position.
 
-For deliberate skips, call `Queue.SkipDead(ctx, id)` with the reviewed local row
-ID. Malformed records retain the protocol, destination, any broker sequence
-and a reason code. The same malformed AMQP message can produce another
-diagnostic receipt after redelivery.
+Outbox writes serialize per key. The Inbox processes one outstanding receipt at a time per consumer, broker destination, partition, and key. Different keys can run concurrently after receipt commit, and unkeyed receipts run independently.
 
-The adapters send CloudEvents 1.0 as structured JSON and accept structured
-and binary CloudEvents. AMQP carries binary ordering keys in the
-`txrelay-ordering-key` application property. JetStream carries a raw standard
-Base64 key in the `Txrelay-Ordering-Key` header. The SDK extracts the standard
-W3C trace context separately from the CloudEvent. Source, ID and type are
-limited to 1024, 512 and 512 bytes respectively. Outbox keys are required and
-limited to 512 bytes. Inbox consumer names are limited to 128 bytes.
+| Broker | Inbox ordering |
+| --- | --- |
+| Kafka | Partition offset. |
+| AMQP 1.0 | Database commit order per queue and key. Concurrent delivery and redelivery can change the order relative to publication. |
+| NATS JetStream | Stream sequence across subjects. A durable pull consumer permits one unconfirmed delivery across replicas that share it. |
+
+## Recovery
+
+`Worker.Reconcile` recovers expired claims, reports pending, leased, and dead counts and the oldest enqueue time in the queue, and calls `Options.ReconcileBusiness` when configured. Make that callback idempotent so it can run on any replica. A confirmed send can finalize after the worker deadline while its original Outbox lease is still valid.
+
+A dead event blocks subsequent events for its key. Use the database adapter's queue methods to inspect and resolve dead letters.
+
+- List dead letters with `Queue.Dead(ctx, afterID, limit)`. Start at ID zero and use the last ID as the cursor for the next page.
+- Inspect the event identity, failure reason, broker position, and replay eligibility. Fix the cause and call `Queue.RetryDead(ctx, id)` with the local row ID to retry a replayable event with its original identity and order.
+- Call `Queue.SkipDead(ctx, id)` with the reviewed local row ID to release the key and let later events proceed.
+
+Malformed receipts retain the protocol, destination, any available broker sequence, and a reason code. An AMQP redelivery of a malformed message can create another diagnostic receipt.
+
+## CloudEvents format and limits
+
+The adapters publish CloudEvents 1.0 as structured JSON and accept both structured and binary CloudEvents. AMQP carries the binary ordering key in the `txrelay-ordering-key` application property. JetStream carries it as unpadded standard Base64 in the `Txrelay-Ordering-Key` header. The SDK extracts W3C trace context separately from the CloudEvent.
+
+| Field | Limit |
+| --- | ---: |
+| CloudEvents source | 1,024 bytes |
+| CloudEvents ID and type | 512 bytes each |
+| Outbox ordering key | 512 bytes, required |
+| Inbox consumer name | 128 bytes |
+
+## Release
+
+On GitHub, open **Actions → Release Go modules → Run workflow** on the default
+branch and enter a version such as `v0.1.0`. You can also run
+`gh workflow run release.yml -f version=v0.1.0`.
+
+The workflow updates the root module requirement in each txrelay submodule and
+runs the tests. It pushes the release commit, the root tag (such as `v0.1.0`),
+and each public submodule tag (such as `protocol/kafka_sarama/v0.1.0`) together.
+It then publishes one GitHub Release from the root tag. The integration module
+gets the dependency update and has no release tag.
+
+If publishing the GitHub Release fails after the push, rerun the workflow for
+the same version. The workflow token needs permission to push to the default
+branch and create tags under the repository's rules.
 
 ## Tests
 
-Run `make test-go` from MuonFlow. The independent integration module is in
-`internal/integration`. Set the following environment variables to enable
-tests against disposable services.
+Run these commands from the repository root. Each adapter has its own module, so the root test command covers the core packages.
 
-| Service | Environment |
+```sh
+go test ./...
+(cd persistence/mysql && go test ./...)
+(cd persistence/postgressql && go test ./...)
+(cd protocol/kafka_sarama && go test ./...)
+(cd protocol/amqp && go test ./...)
+(cd protocol/nats_jetstream && go test ./...)
+(cd internal/integration && go test ./...)
+```
+
+Set the corresponding environment variables to enable integration tests against disposable services.
+
+| Service | Environment variables |
 | --- | --- |
 | MySQL 8.4 | `TXRELAY_TEST_MYSQL_DSN` |
 | PostgreSQL 16 | `TXRELAY_TEST_POSTGRES_DSN` |
 | Kafka | `TXRELAY_TEST_KAFKA_BROKERS` |
-| RabbitMQ 4.x | `TXRELAY_TEST_AMQP_URL` and `TXRELAY_TEST_RABBITMQ_URL` for the management API with credentials for the default vhost |
-| NATS Server 2.12 | `TXRELAY_TEST_NATS_URL` with JetStream enabled |
+| RabbitMQ 4.x | `TXRELAY_TEST_AMQP_URL` and `TXRELAY_TEST_RABBITMQ_URL` with management API credentials for the default vhost |
+| NATS Server 2.12 with JetStream | `TXRELAY_TEST_NATS_URL` |
 
-Database fixtures create and drop unique MySQL databases or PostgreSQL
-schemas. Broker fixtures create and remove temporary topics, queues,
-exchanges or streams.
+Database fixtures create and drop temporary MySQL databases or PostgreSQL schemas. Broker fixtures create and remove temporary topics, queues, exchanges, or streams.

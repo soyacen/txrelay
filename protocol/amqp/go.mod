@@ -4,7 +4,6 @@ go 1.27.0
 
 require (
 	github.com/Azure/go-amqp v1.7.0
-	github.com/cloudevents/sdk-go/protocol/amqp/v2 v2.16.2
 	github.com/cloudevents/sdk-go/v2 v2.16.2
 	github.com/soyacen/txrelay v0.0.0
 	go.opentelemetry.io/otel v1.47.0
@@ -27,5 +26,3 @@ require (
 )
 
 replace github.com/soyacen/txrelay => ../..
-
-replace github.com/cloudevents/sdk-go/protocol/amqp/v2 => ./third_party/cloudevents-amqp

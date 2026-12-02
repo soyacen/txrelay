@@ -7,9 +7,9 @@ import (
 	"time"
 
 	wire "github.com/Azure/go-amqp"
-	ceamqp "github.com/cloudevents/sdk-go/protocol/amqp/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
 	"github.com/soyacen/txrelay"
+	ceamqp "github.com/soyacen/txrelay/protocol/amqp/internal/cloudeventsamqp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
