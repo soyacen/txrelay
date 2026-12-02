@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/Azure/go-amqp v1.7.0
 	github.com/cloudevents/sdk-go/v2 v2.16.2
-	github.com/soyacen/txrelay v0.0.0
+	github.com/soyacen/txrelay v0.0.1
 	go.opentelemetry.io/otel v1.47.0
 )
 

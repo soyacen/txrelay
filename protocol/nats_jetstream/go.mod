@@ -6,7 +6,7 @@ require (
 	github.com/cloudevents/sdk-go/protocol/nats_jetstream/v3 v3.0.0-20261202071423-f0a31399bf48
 	github.com/cloudevents/sdk-go/v2 v2.16.2
 	github.com/nats-io/nats.go v1.56.0
-	github.com/soyacen/txrelay v0.0.0
+	github.com/soyacen/txrelay v0.0.1
 	go.opentelemetry.io/otel v1.47.0
 )
 

@@ -6,7 +6,7 @@ require (
 	github.com/IBM/sarama v1.62.0
 	github.com/cloudevents/sdk-go/protocol/kafka_sarama/v2 v2.16.2
 	github.com/cloudevents/sdk-go/v2 v2.16.2
-	github.com/soyacen/txrelay v0.0.0
+	github.com/soyacen/txrelay v0.0.1
 	go.opentelemetry.io/otel v1.47.0
 )
 

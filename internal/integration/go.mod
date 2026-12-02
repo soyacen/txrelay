@@ -11,7 +11,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/nats-io/nats.go v1.56.0
-	github.com/soyacen/txrelay v0.0.0
+	github.com/soyacen/txrelay v0.0.1
 	github.com/soyacen/txrelay/persistence/mysql v0.0.0
 	github.com/soyacen/txrelay/persistence/postgressql v0.0.0
 	github.com/soyacen/txrelay/protocol/amqp v0.0.0
