@@ -1,6 +1,6 @@
 # txrelay
 
-Transactional outbox and durable inbox for Go, with MySQL and PostgreSQL storage and support for Kafka, AMQP 1.0, and NATS JetStream.
+Transactional outbox and durable inbox for Go, with MySQL and PostgreSQL storage and support for Kafka, AMQP 1.0, NATS JetStream, and Redis Streams.
 
 Use txrelay to publish CloudEvents from a database transaction and process incoming events from a durable local queue.
 
@@ -23,6 +23,7 @@ This checkout requires Go 1.27. The core, database adapters, and broker adapters
 | Kafka | `protocol/kafka_sarama` | `producer.Topic(topic)` | `kafka_sarama.NewGroup` |
 | AMQP 1.0 | `protocol/amqp` | `producer.Outbox()` | `amqp.NewConsumer` |
 | NATS JetStream | `protocol/nats_jetstream` | `producer.Outbox()` | `nats_jetstream.NewConsumer` |
+| Redis Streams | `protocol/redis_stream` | `producer.Outbox()` | `redis_stream.NewConsumer` |
 
 Prefix each import suffix with `github.com/soyacen/txrelay/`.
 
@@ -91,10 +92,11 @@ Inside a handler, retrieve its Inbox transaction with `sqltx.TxFromContext(ctx, 
 - **Kafka.** Build the publisher with `kafka_sarama.NewProducer`. Keep consumer group IDs stable and route each ordering key to a stable topic partition.
 - **AMQP 1.0.** Build the publisher with `amqp.NewProducer`. Set the broker URL and link address in `amqp.Config`. For RabbitMQ 4.x, create durable queues, exchanges, and bindings ahead of time. A consumer can use `/queues/orders` and a producer can use `/exchanges/domain-events/orders` or `/queues/orders`. Use `amqps://` and configure `TLSConfig` when using a private CA. The receiver's database account needs access to `inbox_streams` for keyed receipts.
 - **NATS JetStream.** Build the publisher with `nats_jetstream.NewProducer` using the stream and publish subject. Precreate the stream and a durable pull consumer with explicit acknowledgments, `MaxAckPending=1`, and `MaxDeliver=-1`. Set `AckWait` above the time needed to commit and acknowledge an Inbox receipt. Keep stream and durable consumer names stable across restarts and replicas. Configure TLS and authentication through the connection options.
+- **Redis Streams.** Precreate the stream and group with `XGROUP CREATE orders billing 0-0 MKSTREAM`. Use `$` instead of `0-0` to start after existing entries. Pass an application-owned `go-redis/v9` client to `redis_stream.NewProducer(client, "orders")` and `redis_stream.NewConsumer(client, redis_stream.ConsumerConfig{Stream: "orders", Group: "billing", Consumer: replicaName}, receiver)`. Keep the group and Inbox name stable across replicas and give each running replica a distinct Redis consumer name. Set `ClaimIdle` above the time needed to receive and acknowledge a delivery, including `MessageTimeout`. Configure finite client I/O timeouts and set `ContextTimeoutEnabled: true` to honor command context deadlines. Close the client after the consumer and workers exit.
 
 ## Delivery and ordering
 
-All three broker adapters use at-least-once delivery. A publish can repeat if the broker confirms the send and the Outbox worker fails to record completion. A delivery can also repeat after the receiver commits its Inbox receipt. Retain receipts for the full replay horizon so deliveries with the same consumer name, CloudEvents source, and event ID reuse their original receipt. Kafka and JetStream also deduplicate by broker position.
+The broker adapters use at-least-once delivery. A publish can repeat if the broker confirms the send and the Outbox worker fails to record completion. A delivery can also repeat after the receiver commits its Inbox receipt. Retain receipts for the full replay horizon so deliveries with the same consumer name, CloudEvents source, and event ID reuse their original receipt. Kafka and JetStream also deduplicate by broker position.
 
 Outbox writes serialize per key. The Inbox processes one outstanding receipt at a time per consumer, broker destination, partition, and key. Different keys can run concurrently after receipt commit, and unkeyed receipts run independently.
 
@@ -103,6 +105,7 @@ Outbox writes serialize per key. The Inbox processes one outstanding receipt at 
 | Kafka | Partition offset. |
 | AMQP 1.0 | Database commit order per queue and key. Concurrent delivery and redelivery can change the order relative to publication. |
 | NATS JetStream | Stream sequence across subjects. A durable pull consumer permits one unconfirmed delivery across replicas that share it. |
+| Redis Streams | Database commit order per stream and key. A later stream entry can commit before an earlier entry is reclaimed. |
 
 ## Recovery
 
@@ -114,11 +117,15 @@ A dead event blocks subsequent events for its key. Use the database adapter's qu
 - Inspect the event identity, failure reason, broker position, and replay eligibility. Fix the cause and call `Queue.RetryDead(ctx, id)` with the local row ID to retry a replayable event with its original identity and order.
 - Call `Queue.SkipDead(ctx, id)` with the reviewed local row ID to release the key and let later events proceed.
 
-Malformed receipts retain the protocol, destination, any available broker sequence, and a reason code. An AMQP redelivery of a malformed message can create another diagnostic receipt.
+Malformed receipts retain the protocol, destination, any available broker sequence, and a reason code. Redelivery of a malformed AMQP or Redis Streams message can create another diagnostic receipt.
+
+With Redis Streams, keep entries long enough for every intended group to acknowledge them, including the expected outage and recovery window. `XACK` follows Inbox persistence, and `XAUTOCLAIM` recovers idle pending deliveries. Redis 7 and later return IDs of trimmed or deleted pending entries encountered during recovery, which the consumer logs. A Redis publish acknowledgment confirms server acceptance. Configure Redis persistence and replication for your durability requirements.
 
 ## CloudEvents format and limits
 
-The adapters publish CloudEvents 1.0 as structured JSON and accept both structured and binary CloudEvents. AMQP carries the binary ordering key in the `txrelay-ordering-key` application property. JetStream carries it as unpadded standard Base64 in the `Txrelay-Ordering-Key` header. The SDK extracts W3C trace context separately from the CloudEvent.
+The adapters publish CloudEvents 1.0 as structured JSON. Kafka, AMQP, and JetStream also accept binary CloudEvents. AMQP carries the binary ordering key in the `txrelay-ordering-key` application property. JetStream carries it as unpadded standard Base64 in the `Txrelay-Ordering-Key` header. The SDK extracts W3C trace context separately from the CloudEvent.
+
+Redis Streams uses the `event` field for the structured JSON envelope. The optional `txrelay-ordering-key` field carries raw key bytes, and the optional `traceparent` and `tracestate` fields carry W3C trace context.
 
 | Field | Limit |
 | --- | ---: |
@@ -154,6 +161,7 @@ go test ./...
 (cd protocol/kafka_sarama && go test ./...)
 (cd protocol/amqp && go test ./...)
 (cd protocol/nats_jetstream && go test ./...)
+(cd protocol/redis_stream && go test ./...)
 (cd internal/integration && go test ./...)
 ```
 
@@ -166,5 +174,6 @@ Set the corresponding environment variables to enable integration tests against 
 | Kafka | `TXRELAY_TEST_KAFKA_BROKERS` |
 | RabbitMQ 4.x | `TXRELAY_TEST_AMQP_URL` and `TXRELAY_TEST_RABBITMQ_URL` with management API credentials for the default vhost |
 | NATS Server 2.12 with JetStream | `TXRELAY_TEST_NATS_URL` |
+| Redis Streams (verified on 6.2.24, 7.2.17, and 8.10.2) | `TXRELAY_TEST_REDIS_URL`, for example `redis://127.0.0.1:6379/0` |
 
 Database fixtures create and drop temporary MySQL databases or PostgreSQL schemas. Broker fixtures create and remove temporary topics, queues, exchanges, or streams.

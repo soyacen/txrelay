@@ -11,12 +11,14 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/nats-io/nats.go v1.56.0
+	github.com/redis/go-redis/v9 v9.24.1
 	github.com/soyacen/txrelay v0.0.1
 	github.com/soyacen/txrelay/persistence/mysql v0.0.0
 	github.com/soyacen/txrelay/persistence/postgressql v0.0.0
 	github.com/soyacen/txrelay/protocol/amqp v0.0.0
 	github.com/soyacen/txrelay/protocol/kafka_sarama v0.0.0
 	github.com/soyacen/txrelay/protocol/nats_jetstream v0.0.0
+	github.com/soyacen/txrelay/protocol/redis_stream v0.0.0
 )
 
 require (
@@ -51,6 +53,7 @@ require (
 	go.opentelemetry.io/otel/log v1.47.0 // indirect
 	go.opentelemetry.io/otel/metric v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
+	go.uber.org/atomic v1.12.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
@@ -71,3 +74,5 @@ replace github.com/soyacen/txrelay/protocol/amqp => ../../protocol/amqp
 replace github.com/soyacen/txrelay/protocol/kafka_sarama => ../../protocol/kafka_sarama
 
 replace github.com/soyacen/txrelay/protocol/nats_jetstream => ../../protocol/nats_jetstream
+
+replace github.com/soyacen/txrelay/protocol/redis_stream => ../../protocol/redis_stream
