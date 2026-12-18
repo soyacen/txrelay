@@ -31,11 +31,12 @@ func TestRedisStreamsAcknowledgementGaps(t *testing.T) {
 		t.Run(db.name, func(t *testing.T) {
 			f := db.setup(t)
 			stream, group := "txrelay-test-"+rand.Text(), "orders"
-			if err := client.XGroupCreateMkStream(t.Context(), stream, group, "0-0").Err(); err != nil {
+			wrongType := stream + "-wrong-type"
+			if err := client.Set(t.Context(), wrongType, "not a stream", 0).Err(); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				if err := client.Del(context.WithoutCancel(t.Context()), stream).Err(); err != nil {
+				if err := client.Del(context.WithoutCancel(t.Context()), stream, wrongType).Err(); err != nil {
 					t.Error(err)
 				}
 			})
@@ -43,12 +44,12 @@ func TestRedisStreamsAcknowledgementGaps(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			missing, err := relayredis.NewProducer(client, stream+"-missing")
+			rejected, err := relayredis.NewProducer(client, wrongType)
 			if err != nil {
 				t.Fatal(err)
 			}
 			checkBrokerAcknowledgementGaps(t, f, brokerPipeline{
-				publish: producer.Outbox(), reject: missing.Outbox(),
+				publish: producer.Outbox(), reject: rejected.Outbox(),
 				start: func(receiver txrelay.Receiver) (func(context.Context) error, error) {
 					consumer, err := relayredis.NewConsumer(client, relayredis.ConsumerConfig{
 						Stream: stream, Group: group, Consumer: rand.Text(), ClaimIdle: 2 * time.Second, MessageTimeout: time.Second,
@@ -59,7 +60,9 @@ func TestRedisStreamsAcknowledgementGaps(t *testing.T) {
 					return consumer.Run, nil
 				},
 				invalid: func(ctx context.Context) error {
-					return client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{"event": "invalid JSON"}}).Err()
+					return client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{
+						"content-type": "application/cloudevents+json", "data": "invalid JSON",
+					}}).Err()
 				},
 			})
 			t.Run("Inbox commit order", func(t *testing.T) { checkRedisInboxCommitOrder(t, f, client) })

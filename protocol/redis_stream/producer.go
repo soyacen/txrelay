@@ -3,13 +3,14 @@ package redis_stream
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
+	"github.com/cloudevents/sdk-go/v2/binding"
 	"github.com/redis/go-redis/v9"
+	redisstreams "github.com/soyacen/cloudevents_redis_streams"
 	"github.com/soyacen/txrelay"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -17,17 +18,15 @@ import (
 )
 
 const (
-	eventField    = "event"
 	keyField      = "txrelay-ordering-key"
 	tracerName    = "github.com/soyacen/txrelay/protocol/redis_stream"
 	maxKeyBytes   = 512
 	maxStreamSize = 1024
 )
 
-// Producer publishes CloudEvents to a precreated Redis stream.
+// Producer publishes CloudEvents to a Redis stream, creating it on first send.
 type Producer struct {
-	client redis.UniversalClient
-	stream string
+	sender *redisstreams.Sender
 }
 
 // NewProducer binds a publisher to stream. The application owns the client.
@@ -35,7 +34,11 @@ func NewProducer(client redis.UniversalClient, stream string) (*Producer, error)
 	if err := validateStream(client, stream); err != nil {
 		return nil, err
 	}
-	return &Producer{client: client, stream: stream}, nil
+	sender, err := redisstreams.NewSenderFromClient(client, stream)
+	if err != nil {
+		return nil, err
+	}
+	return &Producer{sender: sender}, nil
 }
 
 func validateStream(client redis.UniversalClient, stream string) error {
@@ -63,27 +66,19 @@ func (p *Producer) Send(ctx context.Context, key []byte, event *cloudevents.Even
 	if len(key) > maxKeyBytes {
 		return errors.New("txrelay Redis Streams: ordering key exceeds 512 bytes")
 	}
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("encode Redis Streams CloudEvent: %w", err)
-	}
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "txrelay.outbox.publish")
 	defer span.End()
-	span.SetAttributes(attribute.String("messaging.destination.name", p.stream))
+	span.SetAttributes(attribute.String("messaging.destination.name", p.sender.Stream))
+	fields := make(map[string]any)
 	trace := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(ctx, trace)
-	values := map[string]any{eventField: payload}
 	if len(key) != 0 {
-		values[keyField] = key
+		fields[keyField] = key
 	}
 	for name, value := range trace {
-		values[name] = value
+		fields[name] = value
 	}
-	id, err := p.client.XAdd(ctx, &redis.XAddArgs{Stream: p.stream, NoMkStream: true, Values: values}).Result()
-	if errors.Is(err, redis.Nil) || (err == nil && id == "") {
-		return fmt.Errorf("publish Redis Streams message: stream %q must be precreated", p.stream)
-	}
-	if err != nil {
+	if err := p.sender.SendWithFields(binding.WithForceStructured(ctx), binding.ToMessage(event), fields); err != nil {
 		return fmt.Errorf("publish Redis Streams message: %w", err)
 	}
 	return nil
