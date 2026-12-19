@@ -8,6 +8,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/soyacen/txrelay v0.0.2
+	github.com/soyacen/txrelay/persistence v0.0.0
 )
 
 require (
@@ -23,3 +24,5 @@ require (
 )
 
 replace github.com/soyacen/txrelay => ../..
+
+replace github.com/soyacen/txrelay/persistence => ..

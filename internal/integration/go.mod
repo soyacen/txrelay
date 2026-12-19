@@ -49,6 +49,7 @@ require (
 	github.com/rcrowley/go-metrics v0.0.0-20250401214520-65e299d6c5c9 // indirect
 	github.com/soyacen/cloudevents_redis_streams v0.0.2 // indirect
 	github.com/soyacen/gox v0.3.29 // indirect
+	github.com/soyacen/txrelay/persistence v0.0.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel v1.47.0 // indirect
 	go.opentelemetry.io/otel/log v1.47.0 // indirect
@@ -77,3 +78,5 @@ replace github.com/soyacen/txrelay/protocol/kafka_sarama => ../../protocol/kafka
 replace github.com/soyacen/txrelay/protocol/nats_jetstream => ../../protocol/nats_jetstream
 
 replace github.com/soyacen/txrelay/protocol/redis_stream => ../../protocol/redis_stream
+
+replace github.com/soyacen/txrelay/persistence => ../../persistence

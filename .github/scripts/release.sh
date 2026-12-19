@@ -30,6 +30,7 @@ fi
 root_module=$(go mod edit -json | jq -er .Module.Path)
 module_dirs=(.)
 tags=("$version")
+changed_dirs=()
 
 while IFS= read -r -d '' manifest; do
   dir=${manifest%/go.mod}
@@ -42,15 +43,23 @@ while IFS= read -r -d '' manifest; do
     *) tags+=("$dir/$version") ;;
   esac
 
-  root_requirement=$(jq -r --arg root "$root_module" '.Require[]? | select(.Path == $root) | .Version' <<< "$metadata")
-  if [[ -n "$root_requirement" && "$root_requirement" != "$version" ]]; then
-    [[ -z "$release_commit" ]] || fail "$manifest requires $root_module@$root_requirement instead of $version."
-    go mod edit -require="$root_module@$version" "$manifest"
-    go -C "$dir" mod tidy
-    updated=$(go mod edit -json "$manifest" | jq -r --arg root "$root_module" '.Require[]? | select(.Path == $root) | .Version')
-    [[ "$updated" == "$version" ]] || fail "$manifest must require $root_module@$version."
+  changed=false
+  for dependency in "$root_module" "$root_module/persistence"; do
+    requirement=$(jq -r --arg dependency "$dependency" '.Require[]? | select(.Path == $dependency) | .Version' <<< "$metadata")
+    if [[ -n "$requirement" && "$requirement" != "$version" ]]; then
+      [[ -z "$release_commit" ]] || fail "$manifest requires $dependency@$requirement instead of $version."
+      go mod edit -require="$dependency@$version" "$manifest"
+      changed=true
+    fi
+  done
+  if [[ "$changed" == true ]]; then
+    changed_dirs+=("$dir")
   fi
 done < <(git ls-files -z -- '*/go.mod')
+
+for dir in ${changed_dirs[@]+"${changed_dirs[@]}"}; do
+  go -C "$dir" mod tidy
+done
 
 for tag in "${tags[@]}"; do
   ref="refs/tags/$tag"

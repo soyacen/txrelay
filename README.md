@@ -41,6 +41,7 @@ require (
 )
 
 replace github.com/soyacen/txrelay => ../txrelay
+replace github.com/soyacen/txrelay/persistence => ../txrelay/persistence
 replace github.com/soyacen/txrelay/persistence/postgressql => ../txrelay/persistence/postgressql
 replace github.com/soyacen/txrelay/protocol/kafka_sarama => ../txrelay/protocol/kafka_sarama
 ```
@@ -148,7 +149,7 @@ On GitHub, open **Actions → Release Go modules → Run workflow** on the defau
 branch and enter a version such as `v0.1.0`. You can also run
 `gh workflow run release.yml -f version=v0.1.0`.
 
-The workflow updates the root module requirement in each txrelay submodule and
+The workflow updates txrelay module requirements in each submodule and
 runs the tests. It pushes the release commit, the root tag (such as `v0.1.0`),
 and each public submodule tag (such as `protocol/kafka_sarama/v0.1.0`) together.
 It then publishes one GitHub Release from the root tag. The integration module
@@ -164,6 +165,7 @@ Run these commands from the repository root. Each adapter has its own module, so
 
 ```sh
 go test ./...
+(cd persistence && go test ./...)
 (cd persistence/mysql && go test ./...)
 (cd persistence/postgressql && go test ./...)
 (cd protocol/kafka_sarama && go test ./...)

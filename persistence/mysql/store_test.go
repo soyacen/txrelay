@@ -11,7 +11,7 @@ import (
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/jmoiron/sqlx"
 	"github.com/soyacen/txrelay"
-	queuecommon "github.com/soyacen/txrelay/internal/queue"
+	queuecommon "github.com/soyacen/txrelay/persistence/internal/queue"
 	"github.com/soyacen/txrelay/sqltx"
 )
 

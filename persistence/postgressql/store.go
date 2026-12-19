@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jmoiron/sqlx"
 	"github.com/soyacen/txrelay"
-	"github.com/soyacen/txrelay/internal/queue"
+	"github.com/soyacen/txrelay/persistence/internal/queue"
 	"github.com/soyacen/txrelay/sqltx"
 )
 

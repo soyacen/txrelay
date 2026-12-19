@@ -9,7 +9,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/soyacen/gox/databasex/mysqlx"
 	"github.com/soyacen/txrelay"
-	"github.com/soyacen/txrelay/internal/queue"
+	"github.com/soyacen/txrelay/persistence/internal/queue"
 	"github.com/soyacen/txrelay/sqltx"
 )
 
