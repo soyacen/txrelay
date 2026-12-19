@@ -28,6 +28,30 @@ type orderHandler struct{}
 func (orderHandler) EventTypes() []string                             { return []string{"order.created"} }
 func (orderHandler) Handle(context.Context, *cloudevents.Event) error { return nil }
 
+func TestDecodeRejectsAmbiguousAndUnsupportedEnvelopes(t *testing.T) {
+	for _, tc := range []struct{ name, fields string }{
+		{"both encodings", `"specversion":"1.0","data_base64":"YQ==","data":0`},
+		{"both encodings reversed", `"specversion":"1.0","data":0,"data_base64":"YQ=="`},
+		{"unsupported version", `"datacontentencoding":"","specversion":"0.3"`},
+		{"duplicate encoding", `"specversion":"1.0","data_base64":"YQ==","data_base64":"Yg=="`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(`{"source":"/orders","id":"a","type":"order.created",` + tc.fields + `}`)
+			if event := decodeEvent(t.Context(), testMessage{msg: &nats.Msg{Data: data}}); event != nil {
+				t.Fatalf("unexpected accepted event: %v", event)
+			}
+		})
+	}
+}
+
+func TestStructuredPayloadBeforeVersion(t *testing.T) {
+	data := []byte(`{"data_base64":"AP9h","specversion":"1.0","source":"/orders","id":"a","type":"order.created"}`)
+	event := decodeEvent(t.Context(), testMessage{msg: &nats.Msg{Data: data}})
+	if event == nil || !bytes.Equal(event.Data(), []byte{0, 0xff, 'a'}) {
+		t.Fatalf("unexpected structured event: %v", event)
+	}
+}
+
 func TestConnectionErrorsRedactInvalidBrokerCredentials(t *testing.T) {
 	const credential = "unprintable-secret"
 	config := Config{URL: "nats://user:" + credential + "@[%invalid]"}
@@ -197,6 +221,8 @@ func TestReceiveBinaryDataAndInvalidOrderingKeys(t *testing.T) {
 		{name: "missing type", data: raw},
 		{name: "JSON suffix", contentType: "application/vnd.order+json", data: []byte("{}")},
 		{name: "malformed JSON", contentType: "application/json", data: []byte("bad JSON"), invalid: true},
+		{name: "capitalized content type", keyHeaders: nats.Header{"Content-Type": {"application/json"}}, data: []byte("bad JSON"), invalid: true},
+		{name: "conflicting content types", contentType: "text/plain", keyHeaders: nats.Header{"ce-datacontenttype": {"application/json"}}, data: []byte("{}"), invalid: true},
 		{name: "malformed JSON with valid key", contentType: "application/json", data: []byte("bad JSON"), keyHeaders: nats.Header{orderingKey: {"YQ"}}, key: []byte("a"), invalid: true},
 		{name: "invalid UTF8 JSON", contentType: "application/json", data: []byte{'"', 0xff, '"'}, invalid: true},
 		{name: "malformed JSON suffix", contentType: "application/vnd.order+json", data: []byte("bad JSON"), invalid: true},

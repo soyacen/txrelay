@@ -26,13 +26,18 @@ type ProducerConfig struct {
 
 // Producer publishes to JetStream and waits for a persistence acknowledgement.
 type Producer struct {
-	cfg           ProducerConfig
-	mu            sync.Mutex
-	conn          *nats.Conn
-	js            jetstream.JetStream
-	closed        bool
-	connecting    chan struct{}
-	cancelConnect context.CancelFunc
+	cfg        ProducerConfig
+	mu         sync.Mutex
+	conn       *nats.Conn
+	js         jetstream.JetStream
+	closed     bool
+	connecting *pendingConnection
+}
+
+type pendingConnection struct {
+	ready  chan struct{}
+	cancel context.CancelFunc
+	err    error // published by closing ready
 }
 
 // NewProducer validates a fixed stream and subject. The first send connects to NATS.
@@ -100,19 +105,24 @@ func (p *Producer) open(ctx context.Context) (jetstream.JetStream, error) {
 			p.mu.Unlock()
 			return js, nil
 		}
-		if p.connecting != nil {
-			ready := p.connecting
+		if pending := p.connecting; pending != nil {
 			p.mu.Unlock()
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-ready:
+			case <-pending.ready:
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if pending.err != nil {
+					return nil, pending.err
+				}
 				continue
 			}
 		}
-		ready := make(chan struct{})
 		connectCtx, cancel := context.WithCancel(ctx)
-		p.connecting, p.cancelConnect = ready, cancel
+		pending := &pendingConnection{ready: make(chan struct{}), cancel: cancel}
+		p.connecting = pending
 		p.mu.Unlock()
 
 		conn, js, err := p.cfg.connect(connectCtx)
@@ -120,11 +130,18 @@ func (p *Producer) open(ctx context.Context) (jetstream.JetStream, error) {
 
 		p.mu.Lock()
 		closed := p.closed
-		if !closed && err == nil {
+		switch {
+		case closed:
+			pending.err = errProducerClosed
+		case err == nil:
 			p.conn, p.js = conn, js
+		case ctx.Err() == nil:
+			// Share broker failures. If only the initiating caller timed
+			// out or canceled, another waiter can start a fresh attempt.
+			pending.err = err
 		}
-		p.connecting, p.cancelConnect = nil, nil
-		close(ready)
+		p.connecting = nil
+		close(pending.ready)
 		p.mu.Unlock()
 		if closed {
 			if conn != nil {
@@ -141,8 +158,8 @@ func (p *Producer) Close() error {
 	p.mu.Lock()
 	conn := p.conn
 	p.conn, p.js, p.closed = nil, nil, true
-	if p.cancelConnect != nil {
-		p.cancelConnect()
+	if p.connecting != nil {
+		p.connecting.cancel()
 	}
 	p.mu.Unlock()
 	if conn != nil {

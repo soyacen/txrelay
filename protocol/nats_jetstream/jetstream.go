@@ -197,9 +197,9 @@ func (d *initialDialer) Dial(network, address string) (net.Conn, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if dialer, ok := d.dialer.(interface {
-			DialContext(context.Context, string, string) (net.Conn, error)
-		}); ok {
+		// A custom NATS dialer may inherit DialContext from net.Dialer
+		// but implement its routing or handshake only in Dial.
+		if dialer, ok := d.dialer.(*net.Dialer); ok {
 			return d.attempt.track(dialer.DialContext(ctx, network, address))
 		}
 	}

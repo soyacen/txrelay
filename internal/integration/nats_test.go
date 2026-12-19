@@ -140,6 +140,10 @@ func TestJetStreamBinaryReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			ambiguous := []byte(`{"specversion":"1.0","source":"/orders","id":"mixed","type":"order.created.v1","data_base64":"YQ==","data":0}`)
+			if _, err := js.Publish(ctx, subject, ambiguous); err != nil {
+				t.Fatal(err)
+			}
 			raw := []byte{0, 0xff, 'a'}
 			for _, msg := range []struct {
 				id, mediaType, key string
@@ -194,22 +198,22 @@ func TestJetStreamBinaryReceipts(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if info.AckFloor.Stream == 5 {
+				if info.AckFloor.Stream == 6 {
 					break
 				}
 				select {
 				case <-ctx.Done():
-					t.Fatalf("consumer did not acknowledge all five deliveries: %+v", info)
+					t.Fatalf("consumer did not acknowledge all six deliveries: %+v", info)
 				case <-time.After(25 * time.Millisecond):
 				}
 			}
 			stats, err := inbox.Stats(ctx)
-			if err != nil || stats.Pending != 3 || stats.Dead != 2 {
+			if err != nil || stats.Pending != 3 || stats.Dead != 3 {
 				t.Fatalf("unexpected inbox counts: %+v, %v", stats, err)
 			}
 			dead, err := inbox.Dead(ctx, 0, 10)
-			if err != nil || len(dead) != 2 {
-				t.Fatalf("expected two diagnostic receipts: %+v, %v", dead, err)
+			if err != nil || len(dead) != 3 {
+				t.Fatalf("expected three diagnostic receipts: %+v, %v", dead, err)
 			}
 			for i, letter := range dead {
 				if letter.Replayable || letter.Position.Sequence == nil || *letter.Position.Sequence != uint64(i+1) {

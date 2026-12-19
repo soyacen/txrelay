@@ -1,11 +1,13 @@
 package nats_jetstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -186,24 +188,90 @@ func decodeOrderingKey(headers nats.Header) ([]byte, bool) {
 	return key, true
 }
 
-func decodeEvent(ctx context.Context, msg jetstream.Msg) *cloudevents.Event {
-	message := cejetstream.NewMessage(msg)
-	if message.ReadEncoding() == binding.EncodingStructured {
-		// The SDK assumes a cached data_base64 field is quoted. Check
-		// its JSON type before it reaches the CloudEvents decoder.
-		var envelope struct {
-			DataBase64 json.RawMessage `json:"data_base64"`
+// The SDK processes fields in wire order. Reject unsupported versions and
+// ambiguous payloads before it interprets cached data as a Base64 string.
+func validEnvelope(data []byte) bool {
+	if !utf8.Valid(data) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return false
+	}
+	var version string
+	var value json.RawMessage
+	seen := make(map[string]bool)
+	for dec.More() {
+		token, err := dec.Token()
+		name, ok := token.(string)
+		if err != nil || !ok || name == "" || seen[name] {
+			return false
 		}
-		if !utf8.Valid(msg.Data()) || json.Unmarshal(msg.Data(), &envelope) != nil ||
-			(len(envelope.DataBase64) != 0 && envelope.DataBase64[0] != '"') {
-			return nil
+		seen[name] = true
+		if name == "specversion" {
+			if dec.Decode(&version) != nil || version != cloudevents.VersionV1 {
+				return false
+			}
+			continue
+		}
+		if dec.Decode(&value) != nil || (name == "data_base64" && value[0] != '"') {
+			return false
 		}
 	}
-	event, err := binding.ToEvent(ctx, message)
-	if err != nil || txrelay.ValidateEvent(event) != nil {
+	if token, err := dec.Token(); err != nil || token != json.Delim('}') || version == "" || (seen["data"] && seen["data_base64"]) {
+		return false
+	}
+	_, err := dec.Token()
+	return err == io.EOF
+}
+
+func binaryContentType(headers nats.Header) (string, bool) {
+	var contentType string
+	for name, values := range headers {
+		// The binary binding reads the first value of every header.
+		if len(values) == 0 {
+			return "", false
+		}
+		if strings.EqualFold(name, "content-type") || strings.EqualFold(name, "ce-datacontenttype") {
+			for _, value := range values {
+				value = strings.TrimSpace(value)
+				if value == "" || (contentType != "" && contentType != value) {
+					return "", false
+				}
+				contentType = value
+			}
+		}
+	}
+	return contentType, true
+}
+
+func decodeEvent(ctx context.Context, msg jetstream.Msg) *cloudevents.Event {
+	if values, ok := msg.Headers()["ce-specversion"]; ok && (len(values) != 1 || values[0] != cloudevents.VersionV1) {
 		return nil
 	}
-	if message.ReadEncoding() == binding.EncodingBinary && len(event.Data()) != 0 {
+	message := cejetstream.NewMessage(msg)
+	binary := message.ReadEncoding() == binding.EncodingBinary
+	var contentType string
+	if binary {
+		var valid bool
+		contentType, valid = binaryContentType(msg.Headers())
+		if !valid {
+			return nil
+		}
+	} else if !validEnvelope(msg.Data()) {
+		return nil
+	}
+	event, err := binding.ToEvent(ctx, message)
+	if err != nil || event == nil {
+		return nil
+	}
+	if contentType != "" {
+		event.SetDataContentType(contentType)
+	}
+	if txrelay.ValidateEvent(event) != nil {
+		return nil
+	}
+	if binary && len(event.Data()) != 0 {
 		originalMediaType := event.DataMediaType()
 		mediaType := strings.ToLower(originalMediaType)
 		switch mediaType {

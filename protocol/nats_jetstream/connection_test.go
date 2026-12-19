@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -13,9 +15,105 @@ import (
 	"github.com/soyacen/txrelay"
 )
 
+// A custom NATS dialer may embed net.Dialer for TCP settings while
+// implementing routing or a transport handshake in its own Dial method.
+type routedDialer struct {
+	net.Dialer
+	err error
+}
+
+func (d *routedDialer) Dial(string, string) (net.Conn, error) { return nil, d.err }
+
+func TestInitialConnectionUsesCustomDial(t *testing.T) {
+	routed := errors.New("custom route")
+	d := &routedDialer{err: routed}
+	attempt := &connectAttempt{ctx: t.Context()}
+	opts := nats.Options{CustomDialer: d}
+	if err := attempt.configure(&opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"initial", "reconnect"} {
+		_, err := opts.CustomDialer.Dial("test", "orders")
+		if !errors.Is(err, routed) {
+			t.Errorf("%s connection bypassed custom Dial: %v", phase, err)
+		}
+		attempt.finish()
+	}
+}
+
 type inProcessDial func() (net.Conn, error)
 
 func (f inProcessDial) InProcessConn() (net.Conn, error) { return f() }
+
+func TestConcurrentSendersShareConnectionFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		release := make(chan struct{})
+		unavailable := errors.New("broker unavailable")
+		cfg := Config{URL: nats.DefaultURL, Options: []nats.Option{func(*nats.Options) error {
+			attempts.Add(1)
+			<-release
+			return unavailable
+		}}}
+		p, err := NewProducer(ProducerConfig{Config: cfg, Stream: "ORDERS", Subject: "orders"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		const callers = 8
+		done := make(chan error, callers)
+		for range callers {
+			go func() {
+				_, err := p.open(t.Context())
+				done <- err
+			}()
+		}
+		synctest.Wait()
+		close(release)
+		for range callers {
+			waitResult(t, done, unavailable)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("concurrent callers made %d attempts, want 1", got)
+		}
+		if _, err := p.open(t.Context()); !errors.Is(err, unavailable) || attempts.Load() != 2 {
+			t.Fatalf("later call should retry: attempts=%d, err=%v", attempts.Load(), err)
+		}
+	})
+}
+
+func TestCanceledInitiatorDoesNotCancelWaitingSender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, peers := newStalledConnection(t)
+		p, err := NewProducer(ProducerConfig{Config: cfg, Stream: "ORDERS", Subject: "orders"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := p.open(ctx)
+			first <- err
+		}()
+		peer := waitPeer(t, peers)
+		go func() {
+			_, err := p.open(t.Context())
+			second <- err
+		}()
+		synctest.Wait()
+		cancel()
+		waitResult(t, first, context.Canceled)
+		assertPeerClosed(t, peer)
+		next := waitPeer(t, peers)
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitResult(t, second, errProducerClosed)
+		assertPeerClosed(t, next)
+	})
+}
 
 // newStalledConnection accepts a NATS connection without sending INFO.
 func newStalledConnection(t *testing.T) (Config, <-chan net.Conn) {
