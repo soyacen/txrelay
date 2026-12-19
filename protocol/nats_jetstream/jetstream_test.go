@@ -3,6 +3,8 @@ package nats_jetstream
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -29,7 +31,11 @@ func (orderHandler) Handle(context.Context, *cloudevents.Event) error { return n
 func TestConnectionErrorsRedactInvalidBrokerCredentials(t *testing.T) {
 	const credential = "unprintable-secret"
 	config := Config{URL: "nats://user:" + credential + "@[%invalid]"}
-	_, _, err := config.connect()
+	config, err := config.validate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = config.connect(t.Context())
 	if !errors.Is(err, errBrokerURL) || strings.Contains(err.Error(), credential) {
 		t.Fatalf("unexpected URL handling: %v", err)
 	}
@@ -92,6 +98,10 @@ func TestReceiveUsesStreamSequenceAndSettlesAfterCommit(t *testing.T) {
 		"ce-datacontenttype": {"application/json"}, "traceparent": {traceparent}, orderingKey: {structured.Header.Get(orderingKey)},
 	}}
 	malformed := &nats.Msg{Subject: structured.Subject, Data: []byte("bad JSON"), Header: structured.Header}
+	invalidBase64 := &nats.Msg{
+		Subject: structured.Subject, Header: structured.Header,
+		Data: []byte(`{"specversion":"1.0","source":"/orders","id":"first","type":"order.created","data_base64":0}`),
+	}
 	registry, err := txrelay.NewRegistry(orderHandler{})
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +116,7 @@ func TestReceiveUsesStreamSequenceAndSettlesAfterCommit(t *testing.T) {
 		{name: "structured", msg: structured},
 		{name: "binary", msg: binary},
 		{name: "invalid", msg: malformed, disposition: txrelay.Invalid},
+		{name: "nonstring data_base64", msg: invalidBase64, disposition: txrelay.Invalid},
 		{name: "nak", msg: structured, dbErr: dbErr},
 		{name: "lost ack", msg: structured, ackErr: ackErr},
 	} {
@@ -159,6 +170,107 @@ func TestReceiveUsesStreamSequenceAndSettlesAfterCommit(t *testing.T) {
 			}
 			if !errors.Is(err, want) || acks+naks != 1 {
 				t.Fatalf("settlement: ack=%d nak=%d error=%v, want %v", acks, naks, err, want)
+			}
+		})
+	}
+}
+
+func TestReceiveBinaryDataAndInvalidOrderingKeys(t *testing.T) {
+	registry, err := txrelay.NewRegistry(orderHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte{0, 0xff, 'a'}
+	maxKey := bytes.Repeat([]byte{0xff}, 512)
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		data        []byte
+		keyHeaders  nats.Header
+		key         []byte
+		invalid     bool
+	}{
+		{name: "JSON", contentType: "application/json", data: []byte("{}")},
+		{name: "mixed case JSON", contentType: "Application/JSON", data: []byte("{}")},
+		{name: "octets", contentType: "application/octet-stream", data: raw},
+		{name: "text", contentType: "text/plain", data: []byte("hello")},
+		{name: "missing type", data: raw},
+		{name: "JSON suffix", contentType: "application/vnd.order+json", data: []byte("{}")},
+		{name: "malformed JSON", contentType: "application/json", data: []byte("bad JSON"), invalid: true},
+		{name: "malformed JSON with valid key", contentType: "application/json", data: []byte("bad JSON"), keyHeaders: nats.Header{orderingKey: {"YQ"}}, key: []byte("a"), invalid: true},
+		{name: "invalid UTF8 JSON", contentType: "application/json", data: []byte{'"', 0xff, '"'}, invalid: true},
+		{name: "malformed JSON suffix", contentType: "application/vnd.order+json", data: []byte("bad JSON"), invalid: true},
+		{name: "valid key", data: raw, keyHeaders: nats.Header{orderingKey: {base64.RawStdEncoding.EncodeToString(raw)}}, key: raw},
+		{name: "maximum key", data: raw, keyHeaders: nats.Header{orderingKey: {base64.RawStdEncoding.EncodeToString(maxKey)}}, key: maxKey},
+		{name: "empty key", keyHeaders: nats.Header{orderingKey: {""}}, invalid: true},
+		{name: "no header values", keyHeaders: nats.Header{orderingKey: nil}, invalid: true},
+		{name: "bad base64", keyHeaders: nats.Header{orderingKey: {"!"}}, invalid: true},
+		{name: "noncanonical key", keyHeaders: nats.Header{orderingKey: {"YR"}}, invalid: true},
+		{name: "oversized key", keyHeaders: nats.Header{orderingKey: {base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 513))}}, invalid: true},
+		{name: "repeated key", keyHeaders: nats.Header{orderingKey: {"YQ", "Yg"}}, invalid: true},
+		{name: "different case", data: raw, keyHeaders: nats.Header{strings.ToLower(orderingKey): {"YQ"}}, key: []byte("a")},
+		{name: "duplicate case", keyHeaders: nats.Header{orderingKey: {"YQ"}, strings.ToLower(orderingKey): {"Yg"}}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := nats.Header{
+				"ce-specversion": {"1.0"}, "ce-id": {"first"}, "ce-type": {"order.created"}, "ce-source": {"/orders"},
+			}
+			if tc.contentType != "" {
+				headers.Set("content-type", tc.contentType)
+			}
+			for name, values := range tc.keyHeaders {
+				headers[name] = values
+			}
+			committed, acked := false, false
+			consumer, err := NewConsumer(ConsumerConfig{Config: Config{URL: nats.DefaultURL}, Stream: "ORDERS", Durable: "worker"}, txrelay.Receiver{
+				Handlers: registry,
+				Store: receiptStore(func(_ context.Context, receipt txrelay.Receipt) error {
+					if !bytes.Equal(receipt.Position.Key, tc.key) {
+						t.Fatalf("ordering key = %x, want %x", receipt.Position.Key, tc.key)
+					}
+					if tc.invalid {
+						if receipt.Disposition != txrelay.Invalid || receipt.Event != nil {
+							t.Fatalf("expected diagnostic receipt, got %+v", receipt)
+						}
+					} else {
+						if receipt.Disposition != txrelay.Accepted || receipt.Event == nil {
+							t.Fatalf("expected accepted receipt, got %+v", receipt)
+						}
+						payload, err := json.Marshal(receipt.Event)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var restored cloudevents.Event
+						if err := json.Unmarshal(payload, &restored); err != nil {
+							t.Fatal(err)
+						}
+						if !bytes.Equal(restored.Data(), tc.data) || restored.DataContentType() != tc.contentType {
+							t.Fatalf("payload or media type changed: %x (%q)", restored.Data(), restored.DataContentType())
+						}
+					}
+					committed = true
+					return nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = consumer.receive(t.Context(), testMessage{
+				msg: &nats.Msg{Header: headers, Data: tc.data},
+				ack: func(context.Context) error {
+					if !committed {
+						t.Fatal("ack before commit")
+					}
+					acked = true
+					return nil
+				},
+				nak: func(time.Duration) error {
+					t.Fatal("unexpected NAK")
+					return nil
+				},
+			})
+			if err != nil || !acked {
+				t.Fatalf("delivery not acknowledged: %v", err)
 			}
 		})
 	}

@@ -125,6 +125,8 @@ With Redis Streams, keep entries long enough for every intended group to acknowl
 
 The adapters publish CloudEvents 1.0 as structured JSON and also accept binary CloudEvents. AMQP carries the binary ordering key in the `txrelay-ordering-key` application property. JetStream carries it as unpadded standard Base64 in the `Txrelay-Ordering-Key` header. The SDK extracts W3C trace context separately from the CloudEvent.
 
+JetStream allows the ordering key header to be absent. A present header must contain a single canonical Base64 value encoding 1 to 512 bytes. Malformed keys and events are recorded as invalid Inbox receipts and acknowledged after persistence. Binary CloudEvents with non-JSON or unspecified content types use `data_base64` in the stored envelope to preserve the original bytes.
+
 Redis Streams uses the CloudEvents binding from [cloudevents_redis_streams](https://github.com/soyacen/cloudevents_redis_streams). Structured entries contain `content-type` (`application/cloudevents+json`) and `data` (the complete CloudEvents envelope). Binary entries use `ce_*` fields for CloudEvents attributes and extensions, `content-type` for the event data content type, and `data` for the original payload. Both modes support the optional `txrelay-ordering-key` field carrying raw key bytes and the optional `traceparent` and `tracestate` fields carrying W3C trace context.
 
 | Field | Limit |

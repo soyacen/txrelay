@@ -3,12 +3,15 @@ package nats_jetstream
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	cejetstream "github.com/cloudevents/sdk-go/protocol/nats_jetstream/v3"
+	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -70,7 +73,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 }
 
 func (c *Consumer) run(ctx context.Context) error {
-	conn, js, err := c.cfg.Config.connect()
+	conn, js, err := c.cfg.Config.connect(ctx)
 	if err != nil {
 		return err
 	}
@@ -81,20 +84,28 @@ func (c *Consumer) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("bind JetStream consumer: %w", err)
 	}
-	if err := c.validateConsumer(consumer.CachedInfo().Config); err != nil {
+	cfg := consumer.CachedInfo().Config
+	if err := c.validateConsumer(cfg); err != nil {
 		return err
 	}
 
+	pullTimeout := jetstream.DefaultExpires
+	if cfg.MaxRequestExpires > 0 {
+		pullTimeout = min(pullTimeout, cfg.MaxRequestExpires)
+	}
 	for ctx.Err() == nil {
-		msg, err := consumer.Next(jetstream.FetchContext(ctx))
-		if errors.Is(err, nats.ErrTimeout) {
+		pullCtx, cancel := context.WithTimeout(ctx, pullTimeout)
+		msg, err := consumer.Next(jetstream.FetchContext(pullCtx))
+		timedOut := errors.Is(pullCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if errors.Is(err, nats.ErrTimeout) || (err != nil && timedOut) {
 			continue
 		}
 		if err != nil {
 			return fmt.Errorf("receive JetStream delivery: %w", err)
-		}
-		if ctx.Err() != nil {
-			return nil
 		}
 		if err := c.receive(ctx, msg); err != nil {
 			return err
@@ -133,16 +144,10 @@ func (c *Consumer) receive(ctx context.Context, msg jetstream.Msg) error {
 	traceContext := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(workCtx, traceContext)
 
-	var key []byte
-	rawKey := msg.Headers().Get(orderingKey)
-	if len(rawKey) <= base64.RawStdEncoding.EncodedLen(512) {
-		if decoded, err := base64.RawStdEncoding.DecodeString(rawKey); err == nil {
-			key = decoded
-		}
-	}
-	event, err := binding.ToEvent(workCtx, cejetstream.NewMessage(msg))
-	if err != nil {
-		event = nil
+	key, validKey := decodeOrderingKey(msg.Headers())
+	var event *cloudevents.Event
+	if validKey {
+		event = decodeEvent(workCtx, msg)
 	}
 	position := txrelay.Position{
 		Protocol: "nats_jetstream", Destination: metadata.Stream, Sequence: &metadata.Sequence.Stream,
@@ -157,4 +162,72 @@ func (c *Consumer) receive(ctx context.Context, msg jetstream.Msg) error {
 		return fmt.Errorf("confirm JetStream delivery: %w", err)
 	}
 	return nil
+}
+
+// An absent ordering key is permitted. A present header must contain exactly
+// one nonempty, canonical Base64 key within the storage limit.
+func decodeOrderingKey(headers nats.Header) ([]byte, bool) {
+	var key []byte
+	for name, values := range headers {
+		if !strings.EqualFold(name, orderingKey) {
+			continue
+		}
+		if key != nil || len(values) != 1 || len(values[0]) == 0 ||
+			len(values[0]) > base64.RawStdEncoding.EncodedLen(512) {
+			return nil, false
+		}
+		decoded, err := base64.RawStdEncoding.Strict().DecodeString(values[0])
+		if err != nil || len(decoded) == 0 || len(decoded) > 512 ||
+			base64.RawStdEncoding.EncodeToString(decoded) != values[0] {
+			return nil, false
+		}
+		key = decoded
+	}
+	return key, true
+}
+
+func decodeEvent(ctx context.Context, msg jetstream.Msg) *cloudevents.Event {
+	message := cejetstream.NewMessage(msg)
+	if message.ReadEncoding() == binding.EncodingStructured {
+		// The SDK assumes a cached data_base64 field is quoted. Check
+		// its JSON type before it reaches the CloudEvents decoder.
+		var envelope struct {
+			DataBase64 json.RawMessage `json:"data_base64"`
+		}
+		if !utf8.Valid(msg.Data()) || json.Unmarshal(msg.Data(), &envelope) != nil ||
+			(len(envelope.DataBase64) != 0 && envelope.DataBase64[0] != '"') {
+			return nil
+		}
+	}
+	event, err := binding.ToEvent(ctx, message)
+	if err != nil || txrelay.ValidateEvent(event) != nil {
+		return nil
+	}
+	if message.ReadEncoding() == binding.EncodingBinary && len(event.Data()) != 0 {
+		originalMediaType := event.DataMediaType()
+		mediaType := strings.ToLower(originalMediaType)
+		switch mediaType {
+		case "application/json", "text/json", "application/cloudevents+json", "application/cloudevents-batch+json":
+			if !json.Valid(event.Data()) || !utf8.Valid(event.Data()) {
+				return nil
+			}
+			// The SDK's structured decoder recognizes these media types
+			// case-sensitively. Keep the original media type and bytes.
+			event.DataBase64 = originalMediaType != mediaType
+		default:
+			if strings.HasSuffix(mediaType, "+json") && (!json.Valid(event.Data()) || !utf8.Valid(event.Data())) {
+				return nil
+			}
+			// The binary binding does not set DataBase64. Preserve arbitrary
+			// octets when the event is serialized into structured JSON.
+			event.DataBase64 = true
+		}
+	}
+	// Validate the same representation that the Inbox will persist. Decoding
+	// and envelope validation alone do not guarantee serializable event data.
+	payload, err := json.Marshal(event)
+	if err != nil || !utf8.Valid(payload) {
+		return nil
+	}
+	return event
 }
