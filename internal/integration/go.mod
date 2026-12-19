@@ -12,7 +12,7 @@ require (
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/nats-io/nats.go v1.56.0
 	github.com/redis/go-redis/v9 v9.24.1
-	github.com/soyacen/txrelay v0.0.2
+	github.com/soyacen/txrelay v0.0.3
 	github.com/soyacen/txrelay/persistence/mysql v0.0.0
 	github.com/soyacen/txrelay/persistence/postgressql v0.0.0
 	github.com/soyacen/txrelay/protocol/amqp v0.0.0
@@ -49,7 +49,7 @@ require (
 	github.com/rcrowley/go-metrics v0.0.0-20250401214520-65e299d6c5c9 // indirect
 	github.com/soyacen/cloudevents_redis_streams v0.0.2 // indirect
 	github.com/soyacen/gox v0.3.29 // indirect
-	github.com/soyacen/txrelay/persistence v0.0.0 // indirect
+	github.com/soyacen/txrelay/persistence v0.0.3 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel v1.47.0 // indirect
 	go.opentelemetry.io/otel/log v1.47.0 // indirect

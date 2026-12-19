@@ -6,7 +6,7 @@ require (
 	github.com/cloudevents/sdk-go/v2 v2.16.2
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/soyacen/cloudevents_redis_streams v0.0.2
-	github.com/soyacen/txrelay v0.0.2
+	github.com/soyacen/txrelay v0.0.3
 	go.opentelemetry.io/otel v1.47.0
 )
 
