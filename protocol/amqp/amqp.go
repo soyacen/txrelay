@@ -2,6 +2,7 @@
 package amqp
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	wire "github.com/Azure/go-amqp"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
+	"github.com/cloudevents/sdk-go/v2/binding/format"
+	"github.com/cloudevents/sdk-go/v2/binding/utils"
 	"github.com/soyacen/txrelay"
 	ceamqp "github.com/soyacen/txrelay/protocol/amqp/internal/cloudeventsamqp"
 	"go.opentelemetry.io/otel"
@@ -81,14 +84,15 @@ func (cfg Config) connect(ctx context.Context) (*wire.Conn, *wire.Session, error
 }
 
 func encode(ctx context.Context, key []byte, event *cloudevents.Event) (*wire.Message, error) {
-	if err := txrelay.ValidateEvent(event); err != nil {
+	payload, err := txrelay.MarshalEvent(event)
+	if err != nil {
 		return nil, err
 	}
 	if len(key) > 512 {
 		return nil, errors.New("txrelay amqp: ordering key exceeds 512 bytes")
 	}
 	msg := &wire.Message{Header: &wire.MessageHeader{Durable: true}}
-	if err := ceamqp.WriteMessage(binding.WithForceStructured(ctx), binding.ToMessage(event), msg); err != nil {
+	if err := ceamqp.WriteMessage(binding.WithForceStructured(ctx), utils.NewStructuredMessage(format.JSON, bytes.NewReader(payload)), msg); err != nil {
 		return nil, fmt.Errorf("encode AMQP CloudEvent: %w", err)
 	}
 	carrier := propagation.MapCarrier{}

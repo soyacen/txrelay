@@ -2,6 +2,7 @@ package txrelay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -85,5 +86,110 @@ func TestReceiverClassifiesRecords(t *testing.T) {
 	event.SetType("orders.created")
 	if err := receiver.Receive(t.Context(), position, &event); err != nil || store.receipt.Disposition != Ignored || store.receipt.Event.ID() != event.ID() {
 		t.Fatalf("ignored record: %+v, %v", store.receipt, err)
+	}
+}
+
+func TestInvalidPayloadBecomesDiagnosticReceipt(t *testing.T) {
+	store := &receiptStub{}
+	registry, _ := NewRegistry()
+	receiver := Receiver{Store: store, Handlers: registry}
+	for _, tc := range []struct{ content, id, data string }{
+		{"application/json", "first", "{"},
+		{"application/order+json", "second", "oops"},
+		{"application/json", "third", "\"\xff\""},
+		{"application/json", "bad\xff", "{}"},
+	} {
+		event := cloudevents.NewEvent()
+		event.SetID(tc.id)
+		event.SetType("orders.created")
+		event.SetSource("/orders")
+		event.SetDataContentType(tc.content)
+		event.DataEncoded = []byte(tc.data)
+		err := receiver.Receive(t.Context(), Position{Protocol: "kafka", Destination: "orders"}, &event)
+		if err != nil || store.receipt.Disposition != Invalid || store.receipt.Event != nil {
+			t.Errorf("invalid %q: disposition %v, err %v", tc.id, store.receipt.Disposition, err)
+		}
+	}
+}
+
+func TestWorkerLeaseAndHandlerFailure(t *testing.T) {
+	queue := &queueStub{job: Delivery{Attempts: 1}}
+	handle := func(context.Context, Delivery) error { return errors.Join(errors.New("business error"), ErrClaimLost) }
+	if _, err := NewWorker(queue, handle, Options{AttemptTimeout: time.Microsecond}); err == nil {
+		t.Error("accepted unsupported lease")
+	}
+	worker, err := NewWorker(queue, handle, Options{MaxAttempts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.Drain(t.Context()); err != nil || !queue.dead {
+		t.Fatalf("handler error mistaken for a lost lease: dead=%v err=%v", queue.dead, err)
+	}
+}
+
+func TestRegistryMissingEvent(t *testing.T) {
+	registry, _ := NewRegistry()
+	if err := registry.Handle(t.Context(), Delivery{}); err == nil {
+		t.Fatal("missing event accepted")
+	}
+}
+
+func TestUnrepresentableEventTime(t *testing.T) {
+	event := cloudevents.NewEvent()
+	event.SetID("future")
+	event.SetSource("/orders")
+	event.SetType("orders.created")
+	for _, timestamp := range []time.Time{
+		time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(9999, 12, 31, 23, 30, 0, 0, time.FixedZone("west", -3600)),
+	} {
+		event.SetTime(timestamp)
+		if payload, err := MarshalEvent(&event); err == nil {
+			var decoded cloudevents.Event
+			t.Fatalf("accepted non-RFC3339 timestamp: %s, decode error: %v", payload, json.Unmarshal(payload, &decoded))
+		}
+	}
+}
+
+func TestWorkerHandlerPanicAndRetryDelay(t *testing.T) {
+	queue := &queueStub{job: Delivery{Attempts: 1}}
+	worker, err := NewWorker(queue, func(context.Context, Delivery) error { panic("handler failed") }, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.Drain(t.Context()); err != nil || queue.dead || queue.delay != time.Second {
+		t.Fatalf("panic retry: %+v, %v", queue, err)
+	}
+	if got := RetryDelay(3, -time.Second, time.Minute); got != 0 {
+		t.Fatalf("negative delay: %v", got)
+	}
+	if got := RetryDelay(64, 1<<62, 1<<63-1); got != 1<<63-1 {
+		t.Fatalf("overflow: %v", got)
+	}
+}
+
+func TestMarshalEventRejectsInvalidExtensionMap(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		key   string
+		value any
+	}{
+		{"out of range", "count", int64(1 << 40)},
+		{"invalid type", "metadata", map[string]string{"x": "y"}},
+		{"reserved id", "id", "overwritten"},
+		{"invalid UTF-8", "label", "\xff"},
+		{"noncanonical name", "Seed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := cloudevents.NewEvent()
+			event.SetID("original")
+			event.SetSource("/orders")
+			event.SetType("orders.created")
+			event.SetExtension("seed", true)
+			event.Context.(*cloudevents.EventContextV1).Extensions[tc.key] = tc.value
+			if payload, err := MarshalEvent(&event); err == nil {
+				t.Fatalf("accepted invalid extension: %s", payload)
+			}
+		})
 	}
 }

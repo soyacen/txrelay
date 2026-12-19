@@ -2,7 +2,6 @@ package kafka_sarama
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -42,15 +41,12 @@ func (p *Producer) Send(ctx context.Context, topic string, key []byte, event *cl
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := txrelay.ValidateEvent(event); err != nil {
+	payload, err := txrelay.MarshalEvent(event)
+	if err != nil {
 		return err
 	}
 	ctx, span := otel.Tracer("github.com/soyacen/txrelay/protocol/kafka_sarama").Start(ctx, "txrelay.outbox.publish")
 	defer span.End()
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return err
-	}
 	message := &sarama.ProducerMessage{Topic: topic, Key: sarama.ByteEncoder(key), Timestamp: timestamp}
 	binding := kafka_sarama.NewMessage(payload, "application/cloudevents+json", nil)
 	if err := kafka_sarama.WriteProducerMessage(kafka_sarama.WithSkipKeyMapping(ctx), binding, message); err != nil {

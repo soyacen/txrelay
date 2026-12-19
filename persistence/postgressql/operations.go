@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jmoiron/sqlx"
 	"github.com/soyacen/txrelay"
 	"github.com/soyacen/txrelay/internal/queue"
 	"github.com/soyacen/txrelay/sqltx"
@@ -63,7 +64,7 @@ func (q *Queue) Stats(ctx context.Context) (txrelay.Stats, error) {
 		COUNT(*) FILTER (WHERE status = 2) AS leased, COUNT(*) FILTER (WHERE status = 4) AS dead,
 		MIN(created_at) AS oldest FROM %s WHERE %sstatus IN (1, 2, 4)`, q.table, scope)
 	var row statsRow
-	if err := q.db.GetContext(ctx, &row, bind(query), args...); err != nil {
+	if err := sqlx.GetContext(ctx, sqltx.Executor(ctx, q.db), &row, bind(query), args...); err != nil {
 		return txrelay.Stats{}, err
 	}
 	return txrelay.Stats{Pending: uint64(row.Pending.Int64), Leased: uint64(row.Leased.Int64),
@@ -82,7 +83,7 @@ func (q *Queue) Dead(ctx context.Context, after uint64, limit int) ([]txrelay.De
 	query := fmt.Sprintf(`SELECT %s FROM %s AS candidate WHERE %sstatus = ? AND candidate.id > ?
 		ORDER BY candidate.id LIMIT ?`, q.projection(), q.table, scope)
 	var rows []deliveryRow
-	if err := q.db.SelectContext(ctx, &rows, bind(query), append(args, smallint(queue.Dead), bigint(int64(after)), bigint(int64(limit)))...); err != nil {
+	if err := sqlx.SelectContext(ctx, sqltx.Executor(ctx, q.db), &rows, bind(query), append(args, smallint(queue.Dead), bigint(int64(after)), bigint(int64(limit)))...); err != nil {
 		return nil, err
 	}
 	letters := make([]txrelay.DeadLetter, 0, len(rows))
@@ -108,7 +109,7 @@ func (q *Queue) RetryDead(ctx context.Context, id uint64) error {
 	query := fmt.Sprintf(`UPDATE %s SET status = ?, attempts = 0, last_error = NULL,
 		available_at = clock_timestamp(), finished_at = NULL WHERE %sid = ? AND status = ? AND payload IS NOT NULL`, q.table, scope)
 	params := append([]any{smallint(queue.Pending)}, append(args, bigint(int64(id)), smallint(queue.Dead))...)
-	return queue.DeadResult(q.db.ExecContext(ctx, bind(query), params...))
+	return queue.DeadResult(sqltx.Executor(ctx, q.db).ExecContext(ctx, bind(query), params...))
 }
 
 func (q *Queue) SkipDead(ctx context.Context, id uint64) error {
@@ -119,5 +120,5 @@ func (q *Queue) SkipDead(ctx context.Context, id uint64) error {
 	query := fmt.Sprintf(`UPDATE %s SET status = ?, last_error = 'operator_skipped',
 		finished_at = clock_timestamp() WHERE %sid = ? AND status = ?`, q.table, scope)
 	params := append([]any{smallint(queue.Skipped)}, append(args, bigint(int64(id)), smallint(queue.Dead))...)
-	return queue.DeadResult(q.db.ExecContext(ctx, bind(query), params...))
+	return queue.DeadResult(sqltx.Executor(ctx, q.db).ExecContext(ctx, bind(query), params...))
 }

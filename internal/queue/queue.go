@@ -2,6 +2,7 @@
 package queue
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -31,14 +32,7 @@ func EncodeEvent(event *cloudevents.Event, key []byte) ([]byte, error) {
 	if len(key) == 0 || len(key) > 512 {
 		return nil, errors.New("txrelay: outbox ordering key must contain 1 to 512 bytes")
 	}
-	if err := txrelay.ValidateEvent(event); err != nil {
-		return nil, err
-	}
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return nil, fmt.Errorf("encode outbox event: %w", err)
-	}
-	return payload, nil
+	return txrelay.MarshalEvent(event)
 }
 
 type Receipt struct {
@@ -61,10 +55,7 @@ func PrepareReceipt(inbox bool, receipt txrelay.Receipt) (Receipt, error) {
 	}
 	switch receipt.Disposition {
 	case txrelay.Accepted, txrelay.Ignored:
-		if err := txrelay.ValidateEvent(receipt.Event); err != nil {
-			return Receipt{}, err
-		}
-		payload, err := json.Marshal(receipt.Event)
+		payload, err := txrelay.MarshalEvent(receipt.Event)
 		if err != nil {
 			return Receipt{}, err
 		}
@@ -90,12 +81,20 @@ func PrepareReceipt(inbox bool, receipt txrelay.Receipt) (Receipt, error) {
 	return row, nil
 }
 
-func DecodeDelivery(id uint64, attempts int, position txrelay.Position, payload []byte, token string) (txrelay.Delivery, error) {
+// BatchToken is the random prefix shared by one bulk lease update. Both
+// adapters append the row ID in SQL to fence each delivery independently.
+func BatchToken() string {
+	var prefix [16]byte
+	rand.Read(prefix[:])
+	return fmt.Sprintf("%x:", prefix)
+}
+
+func DecodeDelivery(id uint64, attempts int, position txrelay.Position, payload []byte, prefix string) (txrelay.Delivery, error) {
 	event := new(cloudevents.Event)
 	if err := json.Unmarshal(payload, event); err != nil {
 		return txrelay.Delivery{}, fmt.Errorf("decode stored CloudEvent: %w", err)
 	}
-	return txrelay.Delivery{ID: id, Attempts: attempts, Position: position, Event: event, Token: token}, nil
+	return txrelay.Delivery{ID: id, Attempts: attempts, Position: position, Event: event, Token: fmt.Sprintf("%s%d", prefix, id)}, nil
 }
 
 func DecodeDeadLetter(id uint64, attempts int, position txrelay.Position, payload []byte, reason string) (txrelay.DeadLetter, error) {

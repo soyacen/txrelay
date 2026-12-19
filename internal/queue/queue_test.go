@@ -62,3 +62,59 @@ func TestPrepareReceiptGroupsOnlyKeyedRecords(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredEventRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		data          []byte
+	}{
+		{"binary", "application/octet-stream", []byte{0xff, 0, 1}},
+		{"missing type", "", []byte{0x80, 1}},
+		{"mixed case", "Application/JSON; charset=utf-8", []byte(`{"amount":2}`)},
+		{"custom json", "application/order+json", []byte(`{"amount":2}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := cloudevents.NewEvent()
+			event.SetSource("/orders")
+			event.SetID("id")
+			event.SetType("orders.paid")
+			if tc.content != "" {
+				event.SetDataContentType(tc.content)
+			}
+			event.DataEncoded = tc.data
+			out, err := EncodeEvent(&event, []byte("key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pos := txrelay.Position{Protocol: "amqp", Destination: "orders"}
+			row, err := PrepareReceipt(true, txrelay.Receipt{Position: pos, Event: &event})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if event.DataBase64 {
+				t.Fatal("changed caller event")
+			}
+			for _, payload := range [][]byte{out, row.Payload} {
+				job, err := DecodeDelivery(1, 1, pos, payload, "token")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(job.Event.Data(), tc.data) || job.Event.DataContentType() != tc.content {
+					t.Fatalf("decoded %x (%q)", job.Event.Data(), job.Event.DataContentType())
+				}
+			}
+		})
+	}
+}
+
+func TestEventExtensionCannotOverrideData(t *testing.T) {
+	event := cloudevents.NewEvent()
+	event.SetSource("/orders")
+	event.SetID("id")
+	event.SetType("orders.paid")
+	event.DataEncoded = []byte(`{"amount":42}`)
+	event.SetExtension("data", "replacement")
+	if payload, err := EncodeEvent(&event, []byte("key")); err == nil {
+		t.Fatalf("ambiguous data fields: %s", payload)
+	}
+}

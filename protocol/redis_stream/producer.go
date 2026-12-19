@@ -2,6 +2,7 @@
 package redis_stream
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
+	"github.com/cloudevents/sdk-go/v2/binding/format"
+	"github.com/cloudevents/sdk-go/v2/binding/utils"
 	"github.com/redis/go-redis/v9"
 	redisstreams "github.com/soyacen/cloudevents_redis_streams"
 	"github.com/soyacen/txrelay"
@@ -60,7 +63,8 @@ func (p *Producer) Outbox() txrelay.HandleFunc {
 
 // Send waits for Redis to return the ID of the appended event.
 func (p *Producer) Send(ctx context.Context, key []byte, event *cloudevents.Event) error {
-	if err := txrelay.ValidateEvent(event); err != nil {
+	payload, err := txrelay.MarshalEvent(event)
+	if err != nil {
 		return err
 	}
 	if len(key) > maxKeyBytes {
@@ -78,7 +82,7 @@ func (p *Producer) Send(ctx context.Context, key []byte, event *cloudevents.Even
 	for name, value := range trace {
 		fields[name] = value
 	}
-	if err := p.sender.SendWithFields(binding.WithForceStructured(ctx), binding.ToMessage(event), fields); err != nil {
+	if err := p.sender.SendWithFields(binding.WithForceStructured(ctx), utils.NewStructuredMessage(format.JSON, bytes.NewReader(payload)), fields); err != nil {
 		return fmt.Errorf("publish Redis Streams message: %w", err)
 	}
 	return nil

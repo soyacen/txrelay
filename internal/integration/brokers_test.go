@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"reflect"
@@ -40,6 +41,8 @@ func checkBrokerAcknowledgementGaps(t *testing.T, f Fixture, broker brokerPipeli
 
 	enqueue(t, f, "key", "first", "second")
 	first := mustClaim(t, f.Outbox)
+	// The producer is also a public entry point for raw binary events.
+	first.Event.DataEncoded = []byte{0xff, 0, 1}
 	if err := f.Outbox.Complete(ctx, first, broker.reject); err == nil {
 		t.Fatal("broker failure completed the outbox row")
 	}
@@ -58,7 +61,10 @@ func checkBrokerAcknowledgementGaps(t *testing.T, f Fixture, broker brokerPipeli
 	if err := f.Outbox.Complete(ctx, first, broker.publish); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Outbox.Complete(ctx, mustClaim(t, f.Outbox), broker.publish); err != nil {
+	second := mustClaim(t, f.Outbox)
+	second.Event.SetDataContentType("Application/JSON")
+	second.Event.DataEncoded = []byte(`{"value":1}`)
+	if err := f.Outbox.Complete(ctx, second, broker.publish); err != nil {
 		t.Fatal(err)
 	}
 	if err := broker.invalid(ctx); err != nil {
@@ -73,6 +79,9 @@ func checkBrokerAcknowledgementGaps(t *testing.T, f Fixture, broker brokerPipeli
 		if receipt.Event != nil {
 			switch receipt.Event.ID() {
 			case "first":
+				if !bytes.Equal(receipt.Event.Data(), []byte{0xff, 0, 1}) {
+					t.Error("producer changed binary event data")
+				}
 				attempt := deliveries.Add(1)
 				if attempt == 1 {
 					return databaseDown
@@ -84,6 +93,9 @@ func checkBrokerAcknowledgementGaps(t *testing.T, f Fixture, broker brokerPipeli
 					return ackGap
 				}
 			case "second":
+				if receipt.Event.DataContentType() != "Application/JSON" || string(receipt.Event.Data()) != `{"value":1}` {
+					t.Error("producer changed mixed-case JSON event")
+				}
 				if broker.ordered && deliveries.Load() < 3 {
 					overtook.Store(true)
 				}
@@ -155,8 +167,21 @@ func checkBrokerAcknowledgementGaps(t *testing.T, f Fixture, broker brokerPipeli
 		t.Fatal(err)
 	}
 	for range 2 {
-		if n, err := worker.Drain(ctx); err != nil || n != 1 {
-			t.Fatalf("apply one event in the ordered stream: %d, %v", n, err)
+		for {
+			n, err := worker.Drain(ctx)
+			if err != nil || n > 1 {
+				t.Fatalf("apply one event in the ordered stream: %d, %v", n, err)
+			}
+			if n == 1 {
+				break
+			}
+			// A concurrent duplicate receipt may still hold the head row
+			// lock. SKIP LOCKED temporarily returns no claim in that case.
+			select {
+			case <-ctx.Done():
+				t.Fatalf("waiting for the next claim: %v", ctx.Err())
+			case <-ticker.C:
+			}
 		}
 	}
 	if broker.ordered && !reflect.DeepEqual(handled, []string{"first", "second"}) {

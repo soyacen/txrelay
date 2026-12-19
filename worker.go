@@ -49,6 +49,7 @@ type HandleFunc func(context.Context, Delivery) error
 type Queue interface {
 	Claim(context.Context, int, time.Duration, int) ([]Delivery, error)
 	Complete(context.Context, Delivery, HandleFunc) error
+	// Fail updates only a delivery with a still-valid claim, returning ErrClaimLost otherwise.
 	Fail(context.Context, Delivery, time.Duration, bool) error
 	Recover(context.Context, int, int) (int64, error)
 	Stats(context.Context) (Stats, error)
@@ -108,13 +109,17 @@ func NewWorker(queue Queue, handle HandleFunc, options Options) (*Worker, error)
 	}
 	if options.BatchSize < 1 || options.MaxAttempts < 1 || options.PollInterval <= 0 ||
 		options.ReconcileInterval <= 0 || options.AttemptTimeout <= 0 ||
-		options.Lease <= options.AttemptTimeout || options.RetryBase <= 0 || options.RetryMax < options.RetryBase {
+		options.Lease < time.Millisecond || options.Lease <= options.AttemptTimeout ||
+		options.RetryBase <= 0 || options.RetryMax < options.RetryBase {
 		return nil, errors.New("txrelay: invalid worker options")
 	}
 	return &Worker{queue: queue, handle: handle, options: options}, nil
 }
 
 func RetryDelay(attempt int, base, maximum time.Duration) time.Duration {
+	if base <= 0 || maximum <= 0 {
+		return 0
+	}
 	for attempt > 1 && base < maximum {
 		if base > maximum/2 {
 			return maximum
@@ -152,7 +157,7 @@ func (w *Worker) attempt(ctx context.Context, delivery Delivery) error {
 		}()
 		return w.handle(ctx, delivery)
 	})
-	if err == nil || errors.Is(err, ErrClaimLost) {
+	if err == nil {
 		return nil
 	}
 	if ctx.Err() != nil {
@@ -160,7 +165,12 @@ func (w *Worker) attempt(ctx context.Context, delivery Delivery) error {
 	}
 	delay := RetryDelay(delivery.Attempts, w.options.RetryBase, w.options.RetryMax)
 	dead := delivery.Attempts >= w.options.MaxAttempts
-	if err := w.queue.Fail(ctx, delivery, delay, dead); err != nil && !errors.Is(err, ErrClaimLost) {
+	// ErrClaimLost can originate from business code or a rollback-only
+	// transaction. Let Fail check the actual claim before deciding to retry.
+	if err := w.queue.Fail(ctx, delivery, delay, dead); err != nil {
+		if errors.Is(err, ErrClaimLost) {
+			return nil
+		}
 		return fmt.Errorf("txrelay: persist delivery failure: %w", err)
 	}
 	w.options.Logger.WarnContext(ctx, "txrelay delivery failed", "row_id", delivery.ID, "attempt", delivery.Attempts, "dead", dead)

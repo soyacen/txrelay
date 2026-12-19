@@ -18,6 +18,7 @@ import (
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
 	"github.com/cloudevents/sdk-go/v2/binding/format"
+	"github.com/cloudevents/sdk-go/v2/binding/utils"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/soyacen/txrelay"
@@ -221,14 +222,15 @@ func (d *initialInProcess) InProcessConn() (net.Conn, error) {
 }
 
 func encode(ctx context.Context, subject string, key []byte, event *cloudevents.Event) (*nats.Msg, error) {
-	if err := txrelay.ValidateEvent(event); err != nil {
+	payload, err := txrelay.MarshalEvent(event)
+	if err != nil {
 		return nil, err
 	}
 	if len(key) > 512 {
 		return nil, errors.New("txrelay JetStream: ordering key exceeds 512 bytes")
 	}
 	var body bytes.Buffer
-	headers, err := cejetstream.WriteMsg(binding.WithForceStructured(ctx), binding.ToMessage(event), &body)
+	headers, err := cejetstream.WriteMsg(binding.WithForceStructured(ctx), utils.NewStructuredMessage(format.JSON, bytes.NewReader(payload)), &body)
 	if err != nil {
 		return nil, fmt.Errorf("encode JetStream CloudEvent: %w", err)
 	}

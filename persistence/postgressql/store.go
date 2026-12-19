@@ -3,7 +3,6 @@ package postgressql
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -238,9 +237,7 @@ func (q *Queue) Claim(ctx context.Context, limit int, lease time.Duration, maxAt
 		if err := tx.SelectContext(ctx, &rows, bind(query), args...); err != nil || len(rows) == 0 {
 			return err
 		}
-		rawToken := [16]byte{}
-		rand.Read(rawToken[:])
-		token := fmt.Sprintf("%x", rawToken)
+		prefix := queue.BatchToken()
 		ids := make(pgtype.FlatArray[pgtype.Int8], 0, len(rows))
 		deliveries = make([]txrelay.Delivery, 0, len(rows))
 		for _, row := range rows {
@@ -248,16 +245,16 @@ func (q *Queue) Claim(ctx context.Context, limit int, lease time.Duration, maxAt
 			if err != nil {
 				return err
 			}
-			delivery, err := queue.DecodeDelivery(uint64(row.ID.Int64), int(row.Attempts.Int64)+1, position, bytesOf(row.Payload), token)
+			delivery, err := queue.DecodeDelivery(uint64(row.ID.Int64), int(row.Attempts.Int64)+1, position, bytesOf(row.Payload), prefix)
 			if err != nil {
 				return err
 			}
 			ids = append(ids, row.ID)
 			deliveries = append(deliveries, delivery)
 		}
-		update := fmt.Sprintf(`UPDATE %s SET status = $1, lease_token = $2,
+		update := fmt.Sprintf(`UPDATE %s SET status = $1, lease_token = $2::text || id::text,
 			lease_until = clock_timestamp() + $3::interval, attempts = attempts + 1 WHERE id = ANY($4::bigint[])`, q.table)
-		_, err := tx.ExecContext(ctx, update, smallint(queue.Leased), pgtype.Text{String: token, Valid: true}, interval(lease), ids)
+		_, err := tx.ExecContext(ctx, update, smallint(queue.Leased), pgtype.Text{String: prefix, Valid: true}, interval(lease), ids)
 		return err
 	})
 	if err != nil {

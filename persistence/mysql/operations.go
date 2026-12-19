@@ -64,7 +64,7 @@ func (q *Queue) Stats(ctx context.Context) (txrelay.Stats, error) {
 		MIN(CASE WHEN status IN (1, 2, 4) THEN created_at END) AS oldest
 		FROM %s WHERE %sstatus IN (1, 2, 4)`, q.table, scope)
 	var row statsRow
-	err := q.db.GetContext(ctx, &row, query, args...)
+	err := sqlx.GetContext(ctx, sqltx.Executor(ctx, q.db), &row, query, args...)
 	return txrelay.Stats{Pending: row.Pending.Uint64, Leased: row.Leased.Uint64, Dead: row.Dead.Uint64, Oldest: row.Oldest.Time.UTC()}, err
 }
 
@@ -77,7 +77,7 @@ func (q *Queue) Dead(ctx context.Context, after uint64, limit int) ([]txrelay.De
 	query := fmt.Sprintf(`SELECT %s FROM %s AS candidate WHERE %sstatus = ? AND candidate.id > ?
 		ORDER BY candidate.id LIMIT ?`, q.projection(), q.table, scope)
 	var rows []deliveryRow
-	if err := q.db.SelectContext(ctx, &rows, query, append(args, queue.Dead, after, limit)...); err != nil {
+	if err := sqlx.SelectContext(ctx, sqltx.Executor(ctx, q.db), &rows, query, append(args, queue.Dead, after, limit)...); err != nil {
 		return nil, err
 	}
 	letters := make([]txrelay.DeadLetter, 0, len(rows))
@@ -99,12 +99,12 @@ func (q *Queue) RetryDead(ctx context.Context, id uint64) error {
 	scope, args := q.scope("")
 	query := fmt.Sprintf(`UPDATE %s SET status = ?, attempts = 0, last_error = NULL,
 		available_at = UTC_TIMESTAMP(3), finished_at = NULL WHERE %sid = ? AND status = ? AND payload IS NOT NULL`, q.table, scope)
-	return queue.DeadResult(q.db.ExecContext(ctx, query, append([]any{queue.Pending}, append(args, id, queue.Dead)...)...))
+	return queue.DeadResult(sqltx.Executor(ctx, q.db).ExecContext(ctx, query, append([]any{queue.Pending}, append(args, id, queue.Dead)...)...))
 }
 
 func (q *Queue) SkipDead(ctx context.Context, id uint64) error {
 	scope, args := q.scope("")
 	query := fmt.Sprintf(`UPDATE %s SET status = ?, last_error = 'operator_skipped',
 		finished_at = UTC_TIMESTAMP(3) WHERE %sid = ? AND status = ?`, q.table, scope)
-	return queue.DeadResult(q.db.ExecContext(ctx, query, append([]any{queue.Skipped}, append(args, id, queue.Dead)...)...))
+	return queue.DeadResult(sqltx.Executor(ctx, q.db).ExecContext(ctx, query, append([]any{queue.Skipped}, append(args, id, queue.Dead)...)...))
 }

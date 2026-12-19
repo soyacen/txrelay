@@ -87,6 +87,8 @@ Run each worker and the broker consumer with `Run(ctx)`. On shutdown, cancel the
 
 Inside a handler, retrieve its Inbox transaction with `sqltx.TxFromContext(ctx, db)` for business writes. Pass the same context to `store.Enqueue` to save follow-up events. A handler error rolls back local effects and schedules a retry according to the worker's retry policy. External calls need their own idempotency key or a durable local task. Use `sqltx.AfterCommit` for best-effort notifications such as waking a worker that can recover independently.
 
+Nested `sqltx.WithTx` calls on the same pool share one transaction. If a nested call fails, panics, or observes cancellation, the whole transaction rolls back even when the outer handler catches the failure. Wait for any child goroutines before returning. Commit notifications can be registered concurrently. A panic in one notification is logged and the remaining notifications still run.
+
 ## Broker configuration
 
 - **Kafka.** Build the publisher with `kafka_sarama.NewProducer`. Keep consumer group IDs stable and route each ordering key to a stable topic partition.
@@ -113,6 +115,8 @@ Outbox writes serialize per key. The Inbox processes one outstanding receipt at 
 
 A dead event blocks subsequent events for its key. Use the database adapter's queue methods to inspect and resolve dead letters.
 
+`Stats`, `Dead`, `RetryDead`, and `SkipDead` participate in the caller's transaction on the same pool. A rollback also undoes the requested replay or skip. Use a lease of at least one millisecond and longer than the attempt timeout. Keep each delivery's token paired with its original row ID.
+
 - List dead letters with `Queue.Dead(ctx, afterID, limit)`. Start at ID zero and use the last ID as the cursor for the next page.
 - Inspect the event identity, failure reason, broker position, and replay eligibility. Fix the cause and call `Queue.RetryDead(ctx, id)` with the local row ID to retry a replayable event with its original identity and order.
 - Call `Queue.SkipDead(ctx, id)` with the reviewed local row ID to release the key and let later events proceed.
@@ -124,6 +128,8 @@ With Redis Streams, keep entries long enough for every intended group to acknowl
 ## CloudEvents format and limits
 
 The adapters publish CloudEvents 1.0 as structured JSON and also accept binary CloudEvents. AMQP carries the binary ordering key in the `txrelay-ordering-key` application property. JetStream carries it as unpadded standard Base64 in the `Txrelay-Ordering-Key` header. The SDK extracts W3C trace context separately from the CloudEvent.
+
+Declared JSON payloads must contain valid UTF-8 JSON. Invalid events become diagnostic Inbox receipts. MySQL stores the structured envelope as `LONGBLOB` to preserve JSON numbers outside its native JSON precision and range. PostgreSQL stores it as `json`.
 
 JetStream allows the ordering key header to be absent. A present header must contain a single canonical Base64 value encoding 1 to 512 bytes. Malformed keys and events are recorded as invalid Inbox receipts and acknowledged after persistence. Binary CloudEvents with non-JSON or unspecified content types use `data_base64` in the stored envelope to preserve the original bytes.
 

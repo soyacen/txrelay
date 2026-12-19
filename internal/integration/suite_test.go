@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -263,6 +264,7 @@ func CheckKafkaAcknowledgementGaps(t *testing.T, setup func(*testing.T) Fixture)
 
 	enqueue(t, f, "key", "once", "barrier")
 	first := mustClaim(t, outbox)
+	first.Event.DataEncoded = []byte{0xff, 0, 1}
 	acked := errors.New("lost process after producer acknowledgement")
 	err = outbox.Complete(t.Context(), first, func(ctx context.Context, delivery txrelay.Delivery) error {
 		if err := producer.Topic(topic)(ctx, delivery); err != nil {
@@ -293,6 +295,9 @@ func CheckKafkaAcknowledgementGaps(t *testing.T, setup func(*testing.T) Fixture)
 			if err != nil {
 				t.Fatal(err)
 			}
+			if !bytes.Equal(event.Data(), []byte{0xff, 0, 1}) {
+				t.Fatalf("producer changed binary event data: %x", event.Data())
+			}
 			data, err := json.Marshal(event)
 			if err != nil || len(data) == 0 {
 				t.Fatalf("decode broker envelope: %s, %v", data, err)
@@ -322,6 +327,9 @@ func CheckKafkaAcknowledgementGaps(t *testing.T, setup func(*testing.T) Fixture)
 		delivery := mustClaim(t, outbox)
 		if delivery.Event.ID() != id {
 			t.Fatalf("got %s, want %s", delivery.Event.ID(), id)
+		}
+		if id == "once" {
+			delivery.Event.DataEncoded = first.Event.DataEncoded
 		}
 		attempt, cancel := context.WithCancelCause(t.Context())
 		err := outbox.Complete(attempt, delivery, func(ctx context.Context, delivery txrelay.Delivery) error {

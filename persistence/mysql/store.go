@@ -3,7 +3,6 @@ package mysql
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -134,7 +133,7 @@ func nullableBytes(value []byte) any {
 
 type deliveryRow struct {
 	ID          mysqlx.BigIntUnsigned `db:"id"`
-	Payload     mysqlx.JSON           `db:"payload"`
+	Payload     mysqlx.Blob           `db:"payload"`
 	Attempts    mysqlx.IntUnsigned    `db:"attempts"`
 	Key         mysqlx.Blob           `db:"partition_key"`
 	Protocol    mysqlx.Blob           `db:"protocol"`
@@ -200,7 +199,7 @@ func (q *Queue) Claim(ctx context.Context, limit int, lease time.Duration, maxAt
 		if len(rows) == 0 {
 			return nil
 		}
-		token := fmt.Sprintf("%x", randBytes())
+		prefix := queue.BatchToken()
 		ids := make([]uint64, 0, len(rows))
 		deliveries = make([]txrelay.Delivery, 0, len(rows))
 		for _, row := range rows {
@@ -208,16 +207,16 @@ func (q *Queue) Claim(ctx context.Context, limit int, lease time.Duration, maxAt
 			if err != nil {
 				return err
 			}
-			delivery, err := queue.DecodeDelivery(row.ID.Uint64, int(row.Attempts.Uint32)+1, position, row.Payload.Bytes, token)
+			delivery, err := queue.DecodeDelivery(row.ID.Uint64, int(row.Attempts.Uint32)+1, position, row.Payload.Bytes, prefix)
 			if err != nil {
 				return err
 			}
 			ids = append(ids, delivery.ID)
 			deliveries = append(deliveries, delivery)
 		}
-		update := fmt.Sprintf(`UPDATE %s SET status = ?, lease_token = ?,
+		update := fmt.Sprintf(`UPDATE %s SET status = ?, lease_token = CONCAT(?, id),
 			lease_until = TIMESTAMPADD(MICROSECOND, ?, UTC_TIMESTAMP(3)), attempts = attempts + 1 WHERE id IN (?)`, q.table)
-		update, params, err := sqlx.In(update, queue.Leased, token, lease.Microseconds(), ids)
+		update, params, err := sqlx.In(update, queue.Leased, prefix, lease.Microseconds(), ids)
 		if err != nil {
 			return err
 		}
@@ -228,12 +227,6 @@ func (q *Queue) Claim(ctx context.Context, limit int, lease time.Duration, maxAt
 		return nil, fmt.Errorf("claim %s: %w", q.table, err)
 	}
 	return deliveries, nil
-}
-
-func randBytes() [16]byte {
-	var value [16]byte
-	rand.Read(value[:])
-	return value
 }
 
 func (q *Queue) lockClaim(ctx context.Context, tx *sqlx.Tx, id uint64) error {
