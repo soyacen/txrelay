@@ -37,7 +37,7 @@ func TestAdapterModuleBoundary(t *testing.T) {
 	run := func() ([]byte, error) {
 		cmd := exec.Command("go", "build", "-mod=mod", ".")
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOSUMDB=off")
+		cmd.Env = append(os.Environ(), "GOWORK=off")
 		return cmd.CombinedOutput()
 	}
 	if output, err := run(); err != nil {
