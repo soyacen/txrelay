@@ -132,6 +132,9 @@ func RetryDelay(attempt int, base, maximum time.Duration) time.Duration {
 
 // Drain processes at most one batch, with at most one claimed delivery per ordered stream.
 func (w *Worker) Drain(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	deliveries, err := w.queue.Claim(ctx, w.options.BatchSize, w.options.Lease, w.options.MaxAttempts)
 	if err != nil {
 		return 0, err
@@ -155,6 +158,10 @@ func (w *Worker) attempt(ctx context.Context, delivery Delivery) error {
 				err = errors.New("txrelay: delivery handler panicked")
 			}
 		}()
+		// The lease check may have consumed the entire attempt budget.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return w.handle(ctx, delivery)
 	})
 	if err == nil {

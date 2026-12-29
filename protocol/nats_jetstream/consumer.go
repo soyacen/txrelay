@@ -188,48 +188,73 @@ func decodeOrderingKey(headers nats.Header) ([]byte, bool) {
 	return key, true
 }
 
-// The SDK processes fields in wire order. Reject unsupported versions and
-// ambiguous payloads before it interprets cached data as a Base64 string.
-func validEnvelope(data []byte) bool {
+// Decode attributes separately so the SDK cannot interpret JSON strings
+// as plain text for mixed-case and vendor JSON media types.
+func decodeStructured(data []byte) *cloudevents.Event {
 	if !utf8.Valid(data) {
-		return false
+		return nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
-		return false
+		return nil
 	}
-	var version string
-	var value json.RawMessage
-	seen := make(map[string]bool)
+	fields := make(map[string]json.RawMessage)
 	for dec.More() {
 		token, err := dec.Token()
 		name, ok := token.(string)
-		if err != nil || !ok || name == "" || seen[name] {
-			return false
+		if err != nil || !ok || name == "" || fields[name] != nil || name != strings.ToLower(name) {
+			return nil
 		}
-		seen[name] = true
-		if name == "specversion" {
-			if dec.Decode(&version) != nil || version != cloudevents.VersionV1 {
-				return false
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return nil
+		}
+		fields[name] = value
+	}
+	if token, err := dec.Token(); err != nil || token != json.Delim('}') {
+		return nil
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil
+	}
+	var version string
+	if json.Unmarshal(fields["specversion"], &version) != nil || version != cloudevents.VersionV1 {
+		return nil
+	}
+	raw, encoded := fields["data"], fields["data_base64"]
+	delete(fields, "data")
+	delete(fields, "data_base64")
+	attrs, err := json.Marshal(fields)
+	var event cloudevents.Event
+	if err != nil || json.Unmarshal(attrs, &event) != nil {
+		return nil
+	}
+	switch {
+	case encoded != nil:
+		if raw != nil || encoded[0] != '"' || json.Unmarshal(encoded, &event.DataEncoded) != nil {
+			return nil
+		}
+		event.DataBase64 = true
+	case raw != nil:
+		media := strings.ToLower(strings.TrimSpace(event.DataMediaType()))
+		if media == "" || media == "application/json" || media == "text/json" || strings.HasSuffix(media, "+json") {
+			event.DataEncoded = raw
+		} else {
+			var text string
+			if raw[0] != '"' || json.Unmarshal(raw, &text) != nil {
+				return nil
 			}
-			continue
-		}
-		if dec.Decode(&value) != nil || (name == "data_base64" && value[0] != '"') {
-			return false
+			event.DataEncoded = []byte(text)
 		}
 	}
-	if token, err := dec.Token(); err != nil || token != json.Delim('}') || version == "" || (seen["data"] && seen["data_base64"]) {
-		return false
-	}
-	_, err := dec.Token()
-	return err == io.EOF
+	return &event
 }
 
 func binaryContentType(headers nats.Header) (string, bool) {
 	var contentType string
 	for name, values := range headers {
 		// The binary binding reads the first value of every header.
-		if len(values) == 0 {
+		if len(values) == 0 || (strings.HasPrefix(name, "ce-") && len(values) != 1) {
 			return "", false
 		}
 		if strings.EqualFold(name, "content-type") || strings.EqualFold(name, "ce-datacontenttype") {
@@ -250,52 +275,36 @@ func decodeEvent(ctx context.Context, msg jetstream.Msg) *cloudevents.Event {
 		return nil
 	}
 	message := cejetstream.NewMessage(msg)
-	binary := message.ReadEncoding() == binding.EncodingBinary
-	var contentType string
-	if binary {
-		var valid bool
-		contentType, valid = binaryContentType(msg.Headers())
+	var event *cloudevents.Event
+	if message.ReadEncoding() == binding.EncodingBinary {
+		contentType, valid := binaryContentType(msg.Headers())
 		if !valid {
 			return nil
 		}
-	} else if !validEnvelope(msg.Data()) {
-		return nil
-	}
-	event, err := binding.ToEvent(ctx, message)
-	if err != nil || event == nil {
-		return nil
-	}
-	if contentType != "" {
-		event.SetDataContentType(contentType)
+		var err error
+		event, err = binding.ToEvent(ctx, message)
+		if err != nil || event == nil {
+			return nil
+		}
+		if contentType != "" {
+			event.SetDataContentType(contentType)
+		}
+	} else {
+		event = decodeStructured(msg.Data())
 	}
 	if txrelay.ValidateEvent(event) != nil {
 		return nil
 	}
-	if binary && len(event.Data()) != 0 {
-		originalMediaType := event.DataMediaType()
-		mediaType := strings.ToLower(originalMediaType)
-		switch mediaType {
+	// Preserve bytes across a subsequent SDK marshal/unmarshal, including
+	// binary messages that did not declare a content type.
+	if event.DataEncoded != nil {
+		switch event.DataMediaType() {
 		case "application/json", "text/json", "application/cloudevents+json", "application/cloudevents-batch+json":
-			if !json.Valid(event.Data()) || !utf8.Valid(event.Data()) {
-				return nil
-			}
-			// The SDK's structured decoder recognizes these media types
-			// case-sensitively. Keep the original media type and bytes.
-			event.DataBase64 = originalMediaType != mediaType
+		case "":
+			event.DataBase64 = event.DataBase64 || message.ReadEncoding() == binding.EncodingBinary
 		default:
-			if strings.HasSuffix(mediaType, "+json") && (!json.Valid(event.Data()) || !utf8.Valid(event.Data())) {
-				return nil
-			}
-			// The binary binding does not set DataBase64. Preserve arbitrary
-			// octets when the event is serialized into structured JSON.
 			event.DataBase64 = true
 		}
-	}
-	// Validate the same representation that the Inbox will persist. Decoding
-	// and envelope validation alone do not guarantee serializable event data.
-	payload, err := json.Marshal(event)
-	if err != nil || !utf8.Valid(payload) {
-		return nil
 	}
 	return event
 }

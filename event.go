@@ -14,7 +14,20 @@ import (
 
 // ValidateEvent checks the CloudEvents 1.0 envelope and the storage limits.
 func ValidateEvent(event *cloudevents.Event) error {
-	if event == nil || event.Context == nil || event.SpecVersion() != cloudevents.VersionV1 {
+	return validateEvent(event, new(cloudevents.EventContextV1))
+}
+
+func eventContextV1(event *cloudevents.Event) *cloudevents.EventContextV1 {
+	if event == nil {
+		return nil
+	}
+	ctx, _ := event.Context.(*cloudevents.EventContextV1)
+	return ctx
+}
+
+func validateEvent(event *cloudevents.Event, checked *cloudevents.EventContextV1) error {
+	ctx := eventContextV1(event)
+	if ctx == nil {
 		return errors.New("txrelay: expected CloudEvents 1.0")
 	}
 	if err := event.Validate(); err != nil {
@@ -33,8 +46,11 @@ func ValidateEvent(event *cloudevents.Event) error {
 			return fmt.Errorf("txrelay: invalid CloudEvent time: %w", err)
 		}
 	}
-	var checked cloudevents.EventContextV1
-	for name, value := range event.Extensions() {
+	// Rebuild extensions on a private copy so the wire representation uses
+	// the same normalized values that passed validation.
+	*checked = *ctx
+	checked.Extensions = nil
+	for name, value := range ctx.Extensions {
 		if strings.EqualFold(name, "data") || strings.EqualFold(name, "data_base64") {
 			return errors.New("txrelay: extension conflicts with CloudEvent data")
 		}
@@ -46,7 +62,7 @@ func ValidateEvent(event *cloudevents.Event) error {
 		if err := checked.SetExtension(name, value); err != nil {
 			return fmt.Errorf("txrelay: invalid CloudEvent extension %q: %w", name, err)
 		}
-		if str, ok := value.(string); ok && !utf8.ValidString(str) {
+		if str, ok := checked.Extensions[name].(string); ok && !utf8.ValidString(str) {
 			return fmt.Errorf("txrelay: invalid UTF-8 in CloudEvent extension %q", name)
 		}
 	}
@@ -62,10 +78,12 @@ func ValidateEvent(event *cloudevents.Event) error {
 // MarshalEvent encodes a validated structured envelope without changing the
 // caller's event. Binary bindings can leave raw octets in DataEncoded.
 func MarshalEvent(event *cloudevents.Event) ([]byte, error) {
-	if err := ValidateEvent(event); err != nil {
+	var checked cloudevents.EventContextV1
+	if err := validateEvent(event, &checked); err != nil {
 		return nil, err
 	}
 	envelope := *event
+	envelope.Context = &checked
 	if data := event.DataEncoded; data != nil && !event.DataBase64 {
 		// The SDK lowercases JSON media types on write but matches them
 		// case-sensitively on read. Use data_base64 for ambiguous encodings.
@@ -151,7 +169,7 @@ func (r *Registry) Resolve(kind string) (Handler, bool) {
 }
 
 func (r *Registry) Handle(ctx context.Context, delivery Delivery) error {
-	if delivery.Event == nil || delivery.Event.Context == nil {
+	if eventContextV1(delivery.Event) == nil {
 		return errors.New("txrelay: missing delivery event")
 	}
 	handler, found := r.Resolve(delivery.Event.Type())

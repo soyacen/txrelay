@@ -161,3 +161,32 @@ func checkNestedHandlerRollback(t *testing.T, f Fixture, failure error) {
 		t.Errorf("inbox: %+v, %v", stats, err)
 	}
 }
+
+func TestInboxLateSequenceWaitsForActiveLease(t *testing.T) {
+	for name, setup := range map[string]func(*testing.T) Fixture{"mysql": mysqlFixture, "postgres": postgresFixture} {
+		t.Run(name, func(t *testing.T) {
+			inbox, err := setup(t).Inbox("orders")
+			if err != nil {
+				t.Fatal(err)
+			}
+			receive := func(seq uint64, id string) {
+				pos := txrelay.Position{Protocol: "kafka", Destination: "orders", Key: []byte("k"), Sequence: &seq}
+				if err := inbox.Receive(t.Context(), txrelay.Receipt{Position: pos, Event: CloudEvent("/orders", id)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			receive(2, "second")
+			active := mustClaim(t, inbox)
+			receive(1, "first")
+			if jobs, err := inbox.Claim(t.Context(), 5, time.Minute, 5); err != nil || len(jobs) != 0 {
+				t.Fatalf("same key claimed twice: %v, %v", jobs, err)
+			}
+			if err := inbox.Complete(t.Context(), active, func(context.Context, txrelay.Delivery) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if got := mustClaim(t, inbox).Event.ID(); got != "first" {
+				t.Fatal(got)
+			}
+		})
+	}
+}

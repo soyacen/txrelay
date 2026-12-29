@@ -166,10 +166,12 @@ func (q *Queue) projection() string {
 
 func (q *Queue) predecessor() string {
 	if q.inbox() {
+		// A lower broker sequence can arrive after a higher one was leased.
+		// Wait for that lease too, even though it is not a predecessor.
 		return `earlier.consumer_name = candidate.consumer_name AND earlier.protocol = candidate.protocol
 			AND earlier.destination = candidate.destination
 			AND earlier.partition_no = candidate.partition_no AND earlier.stream_key = candidate.stream_key
-			AND earlier.stream_sequence < candidate.stream_sequence`
+			AND (earlier.stream_sequence < candidate.stream_sequence OR earlier.status = 2)`
 	}
 	return "earlier.stream_id = candidate.stream_id AND earlier.stream_sequence < candidate.stream_sequence"
 }

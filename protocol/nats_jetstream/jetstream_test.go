@@ -301,3 +301,22 @@ func TestReceiveBinaryDataAndInvalidOrderingKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestStructuredJSONMediaTypes(t *testing.T) {
+	for _, media := range []string{"Application/JSON", "application/order+json; charset=utf-8"} {
+		for _, payload := range []string{`{"n":12345678901234567890}`, `"123"`} {
+			body := []byte(`{"data":` + payload + `,"specversion":"1.0","id":"a","source":"/orders","type":"order.created","datacontenttype":"` + media + `"}`)
+			event := decodeEvent(t.Context(), testMessage{msg: &nats.Msg{Data: body}})
+			if event == nil || string(event.Data()) != payload || event.DataContentType() != media {
+				t.Errorf("lost structured JSON %s (%s): %v", payload, media, event)
+			}
+		}
+	}
+}
+
+func TestBinaryRejectsRepeatedIdentity(t *testing.T) {
+	headers := nats.Header{"ce-specversion": {"1.0"}, "ce-id": {"one", "two"}, "ce-source": {"/orders"}, "ce-type": {"order.created"}}
+	if got := decodeEvent(t.Context(), testMessage{msg: &nats.Msg{Header: headers}}); got != nil {
+		t.Fatalf("ambiguous identity accepted: %s", got.ID())
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"testing"
 	"time"
 
@@ -191,5 +192,68 @@ func TestMarshalEventRejectsInvalidExtensionMap(t *testing.T) {
 				t.Fatalf("accepted invalid extension: %s", payload)
 			}
 		})
+	}
+}
+
+func TestMarshalEventNormalizesExtensions(t *testing.T) {
+	event := cloudevents.NewEvent()
+	event.SetID("one")
+	event.SetSource("/orders")
+	event.SetType("created")
+	event.SetExtension("seed", true)
+	u, err := url.Parse("https://example.com/order")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Context.(*cloudevents.EventContextV1).Extensions["link"] = u
+	payload, err := MarshalEvent(&event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored cloudevents.Event
+	if err := json.Unmarshal(payload, &restored); err != nil || restored.Extensions()["link"] != u.String() {
+		t.Fatalf("unreadable extension: %s (%v)", payload, err)
+	}
+	if event.Extensions()["link"] != u {
+		t.Fatal("changed caller context")
+	}
+}
+
+type expiredAttemptQueue struct{ queueStub }
+
+func (q *expiredAttemptQueue) Complete(ctx context.Context, job Delivery, handle HandleFunc) error {
+	// Simulate expiry while the store verifies the lease.
+	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	return handle(expired, job)
+}
+
+func TestWorkerSkipsExpiredHandler(t *testing.T) {
+	q := &expiredAttemptQueue{}
+	worker, err := NewWorker(q, func(context.Context, Delivery) error {
+		t.Error("started handler after deadline")
+		return nil
+	}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.Drain(t.Context()); err != nil || q.delay != time.Second {
+		t.Fatalf("retry delay %v, error %v", q.delay, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if n, err := worker.Drain(ctx); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled drain: %d, %v", n, err)
+	}
+}
+
+func TestTypedNilEventContext(t *testing.T) {
+	event := cloudevents.Event{Context: (*cloudevents.EventContextV1)(nil)}
+	if err := ValidateEvent(&event); err == nil {
+		t.Fatal("accepted nil context")
+	}
+	registry, _ := NewRegistry()
+	if err := registry.Handle(t.Context(), Delivery{Event: &event}); err == nil {
+		t.Fatal("dispatched nil context")
 	}
 }
