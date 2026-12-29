@@ -4,16 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"strings"
 	"time"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
-	"github.com/cloudevents/sdk-go/v2/binding"
 	"github.com/redis/go-redis/v9"
 	redisstreams "github.com/soyacen/cloudevents_redis_streams"
 	"github.com/soyacen/txrelay"
+	"github.com/soyacen/txrelay/internal/cewire"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -86,7 +85,8 @@ func NewConsumer(client redis.UniversalClient, cfg ConsumerConfig, receiver txre
 func (c *Consumer) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		message, err := c.consumer.ReceiveMessage(ctx)
-		if errors.Is(err, io.EOF) || ctx.Err() != nil {
+		// Redis can return EOF after a dropped connection while the consumer is still active.
+		if ctx.Err() != nil {
 			return nil
 		}
 		if redis.HasErrorPrefix(err, "WRONGTYPE") {
@@ -123,13 +123,14 @@ func (c *Consumer) receive(ctx context.Context, message *redisstreams.Message) e
 	trace := propagation.MapCarrier{}
 	propagator.Inject(ctx, trace)
 	position := txrelay.Position{Protocol: "redis_stream", Destination: c.cfg.Stream, Trace: trace}
-	key, _ := message.Msg.Values[keyField].(string)
+	raw, present := message.Msg.Values[keyField]
+	key, ok := raw.(string)
 	var event *cloudevents.Event
-	if len(key) <= maxKeyBytes {
-		position.Key = []byte(key)
-		if decoded, err := binding.ToEvent(ctx, message); err == nil {
-			event = decoded
+	if !present || (ok && len(key) > 0 && len(key) <= maxKeyBytes) {
+		if present {
+			position.Key = []byte(key)
 		}
+		event = cewire.Decode(ctx, message)
 	}
 	if err := c.receiver.Receive(ctx, position, event); err != nil {
 		return fmt.Errorf("persist Redis Streams delivery %s: %w", message.Msg.ID, err)

@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/cloudevents/sdk-go/protocol/kafka_sarama/v2"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
-	"github.com/cloudevents/sdk-go/v2/binding"
 	"github.com/soyacen/txrelay"
+	"github.com/soyacen/txrelay/internal/cewire"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -83,7 +84,7 @@ func NewGroup(kafkaConfig Config, groupConfig GroupConfig, receiver txrelay.Rece
 	hardCtx, cancelHard := context.WithCancel(context.Background())
 	return &Group{
 		group:          group,
-		topics:         groupConfig.Topics,
+		topics:         append([]string(nil), groupConfig.Topics...),
 		messageTimeout: groupConfig.MessageTimeout,
 		component:      groupConfig.Component,
 		receiver:       receiver,
@@ -98,9 +99,16 @@ func NewGroup(kafkaConfig Config, groupConfig GroupConfig, receiver txrelay.Rece
 // group after a short backoff so a transient database failure is
 // retried from the last committed offset.
 func (g *Group) Run(ctx context.Context) error {
-	logCtx, cancelLogs := context.WithCancel(ctx)
-	defer cancelLogs()
-	go g.logGroupErrors(logCtx)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if g.hardCtx != nil {
+		if g.hardCtx.Err() != nil {
+			return nil
+		}
+		stop := context.AfterFunc(g.hardCtx, cancel)
+		defer stop()
+	}
+	go g.logGroupErrors(ctx)
 
 	handler := &groupHandler{
 		messageTimeout: g.messageTimeout,
@@ -232,6 +240,9 @@ func (h *groupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim s
 }
 
 func (h *groupHandler) handleMessage(session sarama.ConsumerGroupSession, message *sarama.ConsumerMessage) error {
+	if h.hardCtx != nil && h.hardCtx.Err() != nil {
+		return h.hardCtx.Err()
+	}
 	if message.Offset < 0 {
 		return fmt.Errorf("txrelay Kafka: invalid offset %d", message.Offset)
 	}
@@ -247,15 +258,26 @@ func (h *groupHandler) handleMessage(session sarama.ConsumerGroupSession, messag
 	}
 
 	carrier := propagation.MapCarrier{}
+	// The Kafka binding lowercases keys and collapses duplicate headers.
+	// Reject ambiguous identities before that conversion.
+	ambiguous := false
 	for _, header := range message.Headers {
-		carrier.Set(string(header.Key), string(header.Value))
+		if header == nil {
+			ambiguous = true
+			continue
+		}
+		name := strings.ToLower(string(header.Key))
+		if _, seen := carrier[name]; seen && (name == "content-type" || strings.HasPrefix(name, "ce_")) {
+			ambiguous = true
+		}
+		carrier.Set(name, string(header.Value))
 	}
 	ctx = propagation.TraceContext{}.Extract(ctx, carrier)
 	ctx = otel.GetTextMapPropagator().Extract(ctx, carrier)
 
-	event, err := binding.ToEvent(ctx, kafka_sarama.NewMessageFromConsumerMessage(message))
-	if err != nil {
-		event = nil
+	var event *cloudevents.Event
+	if !ambiguous {
+		event = cewire.Decode(ctx, kafka_sarama.NewMessageFromConsumerMessage(message))
 	}
 
 	ctx, span := otel.Tracer("github.com/soyacen/txrelay/protocol/kafka_sarama").Start(ctx, "txrelay.inbox.receive")
@@ -271,6 +293,9 @@ func (h *groupHandler) handleMessage(session sarama.ConsumerGroupSession, messag
 	position := txrelay.Position{
 		Protocol: "kafka", Destination: message.Topic, Partition: message.Partition, Sequence: &sequence,
 		Key: message.Key, Trace: traceContext,
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := h.receiver.Receive(ctx, position, event); err != nil {
 		span.SetStatus(codes.Error, "persist inbox receipt failed")

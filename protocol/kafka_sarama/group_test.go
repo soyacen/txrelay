@@ -187,3 +187,59 @@ func TestOffsetMarkedOnlyAfterReceiptCommit(t *testing.T) {
 		t.Fatalf("successful commit: %v, marks=%d", err, session.markedCount())
 	}
 }
+
+func TestMessageIdentityAndStructuredData(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		duplicate  bool
+		want       string
+	}{
+		{"vendor JSON", `"datacontenttype":"application/order+json","data":{"amount":1}`, false, `{"amount":1}`},
+		{"duplicate ID", `"id":"second"`, false, ""},
+		{"binary duplicate ID", "", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := &sarama.ConsumerMessage{Topic: "orders", Headers: []*sarama.RecordHeader{{Key: []byte("content-type"), Value: []byte("application/cloudevents+json")}}}
+			msg.Value = []byte(`{"specversion":"1.0","type":"test","source":"/orders","id":"one",` + tc.body + `}`)
+			if tc.duplicate {
+				msg.Headers = nil
+				for _, pair := range [][2]string{{"ce_specversion", "1.0"}, {"ce_type", "test"}, {"ce_source", "/orders"}, {"ce_id", "one"}, {"Ce_Id", "two"}} {
+					msg.Headers = append(msg.Headers, &sarama.RecordHeader{Key: []byte(pair[0]), Value: []byte(pair[1])})
+				}
+				msg.Value = nil
+			}
+			h := groupHandler{receiver: receiverFunc(func(_ context.Context, _ txrelay.Position, e *cloudevents.Event) error {
+				if tc.want == "" {
+					if e != nil {
+						t.Errorf("accepted ambiguous event %q", e.ID())
+					}
+				} else if e == nil || string(e.Data()) != tc.want {
+					t.Errorf("lost payload: %v", e)
+				}
+				return nil
+			})}
+			if err := h.handleMessage(&stubSession{ctx: t.Context()}, msg); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestForceStopBeforeReceipt(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h := groupHandler{hardCtx: ctx, receiver: receiverFunc(func(context.Context, txrelay.Position, *cloudevents.Event) error {
+		t.Error("started after ForceStop")
+		return nil
+	})}
+	session := &stubSession{ctx: t.Context()}
+	if err := h.handleMessage(session, newConsumerMessage(t, "a")); !errors.Is(err, context.Canceled) || session.markedCount() != 0 {
+		t.Fatalf("marks=%d err=%v", session.markedCount(), err)
+	}
+}
+
+func TestTopicMissingEvent(t *testing.T) {
+	if err := new(Producer).Topic("orders")(t.Context(), txrelay.Delivery{}); err == nil {
+		t.Fatal("accepted missing event")
+	}
+}

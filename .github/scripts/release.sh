@@ -30,6 +30,7 @@ fi
 root_module=$(go mod edit -json | jq -er .Module.Path)
 module_dirs=(.)
 tags=("$version")
+public_modules=("$root_module")
 changed_dirs=()
 
 while IFS= read -r -d '' manifest; do
@@ -40,13 +41,27 @@ while IFS= read -r -d '' manifest; do
   module_dirs+=("$dir")
   case "/$dir/" in
     */internal/*) ;;
-    *) tags+=("$dir/$version") ;;
+    *)
+      tags+=("$dir/$version")
+      public_modules+=("$module")
+      ;;
   esac
 
+done < <(git ls-files -z -- '*/go.mod')
+
+# Discover the complete set first: internal/integration sorts before the
+# adapters it imports. Only public modules get a release version.
+for dir in "${module_dirs[@]}"; do
+  manifest="$dir/go.mod"
+  metadata=$(go mod edit -json "$manifest")
   changed=false
-  for dependency in "$root_module" "$root_module/persistence"; do
+  for dependency in "${public_modules[@]}"; do
     requirement=$(jq -r --arg dependency "$dependency" '.Require[]? | select(.Path == $dependency) | .Version' <<< "$metadata")
     if [[ -n "$requirement" && "$requirement" != "$version" ]]; then
+      # Older releases used local v0.0.0 placeholders in the integration suite.
+      if [[ -n "$release_commit" && "$dir" == internal/integration && "$requirement" == v0.0.0 ]]; then
+        continue
+      fi
       [[ -z "$release_commit" ]] || fail "$manifest requires $dependency@$requirement instead of $version."
       go mod edit -require="$dependency@$version" "$manifest"
       changed=true
@@ -55,7 +70,7 @@ while IFS= read -r -d '' manifest; do
   if [[ "$changed" == true ]]; then
     changed_dirs+=("$dir")
   fi
-done < <(git ls-files -z -- '*/go.mod')
+done
 
 for dir in ${changed_dirs[@]+"${changed_dirs[@]}"}; do
   go -C "$dir" mod tidy

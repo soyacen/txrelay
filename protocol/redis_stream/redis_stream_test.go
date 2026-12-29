@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -408,6 +410,71 @@ func TestPendingClaimCursor(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("unexpected remaining pending entries: %+v", pending)
 		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestStructuredReceipt(t *testing.T) {
+	registry, _ := txrelay.NewRegistry(handler{})
+	for _, tc := range []struct {
+		body string
+		want txrelay.Disposition
+	}{
+		{`"datacontenttype":"Application/JSON","data":{"id":1}`, txrelay.Accepted},
+		{`"id":"other"`, txrelay.Invalid},
+		{`"data":0,"data_base64":"YQ=="`, txrelay.Invalid},
+	} {
+		msg := redisstreams.NewMessage(redis.XMessage{Values: map[string]any{"content-type": "application/cloudevents+json", "data": `{"specversion":"1.0","type":"order.changed","source":"/orders","id":"one",` + tc.body + `}`}}, nil, "orders", "g")
+		var got txrelay.Receipt
+		c := Consumer{cfg: ConsumerConfig{Stream: "orders", MessageTimeout: time.Second}, receiver: txrelay.Receiver{Handlers: registry, Store: receiptStore(func(_ context.Context, r txrelay.Receipt) error { got = r; return nil })}}
+		if err := c.receive(t.Context(), msg); err != nil || got.Disposition != tc.want {
+			t.Errorf("%s: disposition=%v err=%v", tc.body, got.Disposition, err)
+		}
+	}
+}
+
+type interruptedClient struct {
+	redis.UniversalClient
+	calls  int
+	cancel context.CancelFunc
+}
+
+func (c *interruptedClient) XGroupCreateMkStream(ctx context.Context, stream, group, start string) *redis.StatusCmd {
+	c.calls++
+	if c.calls == 2 {
+		c.cancel()
+	}
+	return redis.NewStatusResult("", io.EOF)
+}
+
+func TestConsumerRetriesTransientEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		client := &interruptedClient{cancel: cancel}
+		registry, _ := txrelay.NewRegistry(handler{})
+		consumer, err := NewConsumer(client, ConsumerConfig{Stream: "orders", Group: "test", Consumer: "c"}, txrelay.Receiver{
+			Handlers: registry, Store: receiptStore(func(context.Context, txrelay.Receipt) error { return nil }),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := consumer.Run(ctx); err != nil || client.calls != 2 {
+			t.Fatalf("calls=%d, err=%v", client.calls, err)
+		}
+	})
+}
+
+func TestAmbiguousBinaryAttributes(t *testing.T) {
+	registry, _ := txrelay.NewRegistry(handler{})
+	for name, value := range map[string]string{"CE_ID": "two", "ce_datacontenttype": "text/plain"} {
+		fields := map[string]any{"ce_specversion": "1.0", "ce_id": "one", "ce_type": "order.changed", "ce_source": "/orders", "content-type": "application/json", "data": "{}"}
+		fields[name] = value
+		msg := redisstreams.NewMessage(redis.XMessage{Values: fields}, nil, "orders", "g")
+		var got txrelay.Receipt
+		c := Consumer{cfg: ConsumerConfig{Stream: "orders", MessageTimeout: time.Second}, receiver: txrelay.Receiver{Handlers: registry, Store: receiptStore(func(_ context.Context, r txrelay.Receipt) error { got = r; return nil })}}
+		if err := c.receive(t.Context(), msg); err != nil || got.Disposition != txrelay.Invalid {
+			t.Errorf("%s: disposition=%v err=%v", name, got.Disposition, err)
 		}
 	}
 }

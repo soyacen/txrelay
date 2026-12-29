@@ -84,5 +84,8 @@ func NewConfig(clientID string, settings Config) (*sarama.Config, error) {
 	cfg.Consumer.Group.Heartbeat.Interval = 3 * time.Second
 	cfg.Consumer.Group.Rebalance.Timeout = 60 * time.Second
 
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("kafka: invalid configuration: %w", err)
+	}
 	return cfg, nil
 }

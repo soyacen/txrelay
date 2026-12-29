@@ -81,3 +81,9 @@ func TestNewConfigRejectsIncompleteSASLCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestNewConfigRequiresIdempotentVersion(t *testing.T) {
+	if _, err := NewConfig("orders", Config{Version: "0.10.2.0"}); err == nil {
+		t.Fatal("accepted Kafka version without idempotent producers")
+	}
+}

@@ -1,16 +1,12 @@
 package nats_jetstream
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	cejetstream "github.com/cloudevents/sdk-go/protocol/nats_jetstream/v3"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -18,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/soyacen/txrelay"
+	"github.com/soyacen/txrelay/internal/cewire"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -188,68 +185,6 @@ func decodeOrderingKey(headers nats.Header) ([]byte, bool) {
 	return key, true
 }
 
-// Decode attributes separately so the SDK cannot interpret JSON strings
-// as plain text for mixed-case and vendor JSON media types.
-func decodeStructured(data []byte) *cloudevents.Event {
-	if !utf8.Valid(data) {
-		return nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
-		return nil
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		token, err := dec.Token()
-		name, ok := token.(string)
-		if err != nil || !ok || name == "" || fields[name] != nil || name != strings.ToLower(name) {
-			return nil
-		}
-		var value json.RawMessage
-		if dec.Decode(&value) != nil {
-			return nil
-		}
-		fields[name] = value
-	}
-	if token, err := dec.Token(); err != nil || token != json.Delim('}') {
-		return nil
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil
-	}
-	var version string
-	if json.Unmarshal(fields["specversion"], &version) != nil || version != cloudevents.VersionV1 {
-		return nil
-	}
-	raw, encoded := fields["data"], fields["data_base64"]
-	delete(fields, "data")
-	delete(fields, "data_base64")
-	attrs, err := json.Marshal(fields)
-	var event cloudevents.Event
-	if err != nil || json.Unmarshal(attrs, &event) != nil {
-		return nil
-	}
-	switch {
-	case encoded != nil:
-		if raw != nil || encoded[0] != '"' || json.Unmarshal(encoded, &event.DataEncoded) != nil {
-			return nil
-		}
-		event.DataBase64 = true
-	case raw != nil:
-		media := strings.ToLower(strings.TrimSpace(event.DataMediaType()))
-		if media == "" || media == "application/json" || media == "text/json" || strings.HasSuffix(media, "+json") {
-			event.DataEncoded = raw
-		} else {
-			var text string
-			if raw[0] != '"' || json.Unmarshal(raw, &text) != nil {
-				return nil
-			}
-			event.DataEncoded = []byte(text)
-		}
-	}
-	return &event
-}
-
 func binaryContentType(headers nats.Header) (string, bool) {
 	var contentType string
 	for name, values := range headers {
@@ -281,16 +216,15 @@ func decodeEvent(ctx context.Context, msg jetstream.Msg) *cloudevents.Event {
 		if !valid {
 			return nil
 		}
-		var err error
-		event, err = binding.ToEvent(ctx, message)
-		if err != nil || event == nil {
+		event = cewire.Decode(ctx, message)
+		if event == nil {
 			return nil
 		}
 		if contentType != "" {
 			event.SetDataContentType(contentType)
 		}
 	} else {
-		event = decodeStructured(msg.Data())
+		event = cewire.DecodeJSON(msg.Data())
 	}
 	if txrelay.ValidateEvent(event) != nil {
 		return nil

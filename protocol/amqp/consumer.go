@@ -7,8 +7,9 @@ import (
 	"time"
 
 	wire "github.com/Azure/go-amqp"
-	"github.com/cloudevents/sdk-go/v2/binding"
+	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/soyacen/txrelay"
+	"github.com/soyacen/txrelay/internal/cewire"
 	ceamqp "github.com/soyacen/txrelay/protocol/amqp/internal/cloudeventsamqp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -105,13 +106,14 @@ func (c *Consumer) receive(ctx context.Context, receiver settlements, msg *wire.
 	traceContext := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(workCtx, traceContext)
 
-	key, _ := msg.ApplicationProperties[orderingKey].([]byte)
-	if len(key) > 512 {
+	raw, present := msg.ApplicationProperties[orderingKey]
+	key, binary := raw.([]byte)
+	var event *cloudevents.Event
+	if !present || (binary && len(key) > 0 && len(key) <= 512) {
+		event = decodeEvent(workCtx, msg)
+	} else {
+		// A malformed key must not let a keyed event bypass ordering.
 		key = nil
-	}
-	event, err := binding.ToEvent(workCtx, ceamqp.NewMessage(msg, nil))
-	if err != nil {
-		event = nil
 	}
 	position := txrelay.Position{Protocol: "amqp", Destination: c.cfg.Address, Key: key, Trace: traceContext}
 
@@ -125,4 +127,28 @@ func (c *Consumer) receive(ctx context.Context, receiver settlements, msg *wire.
 		return fmt.Errorf("confirm AMQP delivery: %w", err)
 	}
 	return nil
+}
+
+// The binding only reads Data sections. Adapt byte and string Value bodies
+// without changing the original delivery used for settlement.
+func decodeEvent(ctx context.Context, msg *wire.Message) *cloudevents.Event {
+	if msg.Sequence != nil {
+		return nil
+	}
+	if msg.Value != nil {
+		if msg.Data != nil {
+			return nil
+		}
+		var data []byte
+		switch value := msg.Value.(type) {
+		case []byte:
+			data = value
+		case string:
+			data = []byte(value)
+		default:
+			return nil
+		}
+		msg = &wire.Message{Properties: msg.Properties, ApplicationProperties: msg.ApplicationProperties, Data: [][]byte{data}}
+	}
+	return cewire.Decode(ctx, ceamqp.NewMessage(msg, nil))
 }

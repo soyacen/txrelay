@@ -32,7 +32,13 @@ func (p *Producer) Close() error { return p.broker.Close() }
 // Topic binds an outbox worker to a Kafka topic.
 func (p *Producer) Topic(topic string) txrelay.HandleFunc {
 	return func(ctx context.Context, delivery txrelay.Delivery) error {
-		return p.Send(ctx, topic, delivery.Position.Key, delivery.Event, delivery.Event.Time())
+		var timestamp time.Time
+		if delivery.Event != nil {
+			if v1, _ := delivery.Event.Context.(*cloudevents.EventContextV1); v1 != nil {
+				timestamp = v1.GetTime()
+			}
+		}
+		return p.Send(ctx, topic, delivery.Position.Key, delivery.Event, timestamp)
 	}
 }
 

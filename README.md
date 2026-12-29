@@ -130,7 +130,9 @@ With Redis Streams, keep entries long enough for every intended group to acknowl
 
 The adapters publish CloudEvents 1.0 as structured JSON and also accept binary CloudEvents. AMQP carries the binary ordering key in the `txrelay-ordering-key` application property. JetStream carries it as unpadded standard Base64 in the `Txrelay-Ordering-Key` header. The SDK extracts W3C trace context separately from the CloudEvent.
 
-Declared JSON payloads must contain valid UTF-8 JSON. Invalid events become diagnostic Inbox receipts. MySQL stores the structured envelope as `LONGBLOB` to preserve JSON numbers outside its native JSON precision and range. PostgreSQL stores it as `json`.
+AMQP and Redis Streams accept an absent ordering key. A supplied key must contain 1 to 512 bytes. AMQP requires a binary key and accepts Data sections or a single string or binary Value body. Unsupported bodies and malformed keys produce diagnostic receipts.
+
+Structured envelopes must have unique attribute names and may contain at most one of `data` and `data_base64`. Declared JSON payloads must contain valid UTF-8 JSON. Invalid events become diagnostic Inbox receipts. MySQL stores the structured envelope as `LONGBLOB` to preserve JSON numbers outside its native JSON precision and range. PostgreSQL stores it as `json`.
 
 JetStream allows the ordering key header to be absent. A present header must contain a single canonical Base64 value encoding 1 to 512 bytes. Malformed keys and events are recorded as invalid Inbox receipts and acknowledged after persistence. Binary CloudEvents with non-JSON or unspecified content types use `data_base64` in the stored envelope to preserve the original bytes.
 

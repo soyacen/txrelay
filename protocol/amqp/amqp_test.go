@@ -143,3 +143,43 @@ func TestReceiveCommitsBeforeSettlement(t *testing.T) {
 		})
 	}
 }
+
+func TestMalformedOrderingKeyIsNotAnUnorderedEvent(t *testing.T) {
+	registry, _ := txrelay.NewRegistry(orderHandler{})
+	for _, key := range []any{"text", []byte{}, make([]byte, 513)} {
+		msg := wire.NewMessage([]byte(`{"specversion":"1.0","type":"order.created","source":"/orders","id":"id"}`))
+		msg.Properties = &wire.MessageProperties{ContentType: new("application/cloudevents+json")}
+		msg.ApplicationProperties = map[string]any{orderingKey: key}
+		var got txrelay.Receipt
+		c, err := NewConsumer(Config{URL: "amqp://localhost", Address: "orders"}, txrelay.Receiver{Handlers: registry, Store: receiptStore(func(_ context.Context, r txrelay.Receipt) error { got = r; return nil })})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.receive(t.Context(), testSettlements{accept: func(context.Context) error { return nil }}, msg)
+		if err != nil || got.Disposition != txrelay.Invalid || got.Position.Key != nil {
+			t.Errorf("invalid key %T: %+v, %v", key, got, err)
+		}
+	}
+}
+
+func TestAMQPValueBody(t *testing.T) {
+	registry, _ := txrelay.NewRegistry(orderHandler{})
+	var got txrelay.Receipt
+	c, err := NewConsumer(Config{URL: "amqp://localhost", Address: "orders"}, txrelay.Receiver{Handlers: registry, Store: receiptStore(func(_ context.Context, r txrelay.Receipt) error { got = r; return nil })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []any{"hello", []byte("hello"), int64(1)} {
+		msg := &wire.Message{Value: body, ApplicationProperties: map[string]any{"cloudEvents:specversion": "1.0", "cloudEvents:type": "order.created", "cloudEvents:id": "one", "cloudEvents:source": "/orders"}}
+		if err := c.receive(t.Context(), testSettlements{accept: func(context.Context) error { return nil }}, msg); err != nil {
+			t.Fatal(err)
+		}
+		if _, unsupported := body.(int64); unsupported {
+			if got.Disposition != txrelay.Invalid {
+				t.Fatal("unsupported body treated as empty")
+			}
+		} else if got.Event == nil || string(got.Event.Data()) != "hello" {
+			t.Errorf("lost %T body", body)
+		}
+	}
+}
